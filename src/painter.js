@@ -46,7 +46,7 @@ export function isEmptyRect(r) { return r.x1 < r.x0 || r.y1 < r.y0; }
  * (замер: тысяча текселей глубже 5 см по краю модели).
  */
 const DEPTH_BG = 1e8;
-function depthAt(dep, sx, sy) {
+export function depthAt(dep, sx, sy) {
   const { data, w, h, k = 1 } = dep;
   const x0 = Math.max(0, Math.min(w - 1, Math.floor(sx * k - 0.5)));
   const y0 = Math.max(0, Math.min(h - 1, Math.floor(sy * k - 0.5)));
@@ -58,6 +58,59 @@ function depthAt(dep, sx, sy) {
   if (c < DEPTH_BG && c > far) far = c;
   if (d < DEPTH_BG && d > far) far = d;
   return far < 0 ? Infinity : far;
+}
+
+/**
+ * Видна ли точка поверхности спереди: её глубина против снимка глубины.
+ *
+ * 🔴 У текселя за краем треугольника сверяется ближайшая точка самого
+ * треугольника (`край`). Продолженная плоскость в складке уходит под соседнюю
+ * грань, тексель считался спрятанным, и вдоль каждого вогнутого ребра
+ * аппликации и фигуры оставался волосок старого цвета.
+ *
+ * 🔴 Спрашиваем про тексель, а не про его центр. Тексель часто крупнее
+ * пикселя: наполовину ушёл под соседнюю деталь — центр спрятан, а край на
+ * виду, и вдоль каждого нахлёста шла некрашеная нитка (замер на merc_1: 468
+ * чужих точек внутри лассо против 8 при полной заливке). Поэтому при
+ * спрятанном центре смотрим вокруг него на тексель.
+ *
+ * @param {number} k пикселей экрана на тексель (`пикселейНаТексель`)
+ */
+export function виднаСпереди(dep, mvp, W, H, X, Y, Z, край, k = 0) {
+  if (край) { X = край[0]; Y = край[1]; Z = край[2]; }
+  const e = mvp, m = dep.mv;
+  const w = e[3] * X + e[7] * Y + e[11] * Z + e[15];
+  if (w <= 1e-6) return false;
+  const sx = (((e[0] * X + e[4] * Y + e[8] * Z + e[12]) / w) * 0.5 + 0.5) * W;
+  const sy = ((-((e[1] * X + e[5] * Y + e[9] * Z + e[13]) / w)) * 0.5 + 0.5) * H;
+  const z = -(m[2] * X + m[6] * Y + m[10] * Z + m[14]);
+  const порог = z - dep.tol - dep.pxAt(z);
+  if (порог <= depthAt(dep, sx, sy)) return true;
+  if (k < 0.25) return false;
+  // Фон не в счёт: за силуэтом «видно» всё.
+  for (let i = 0; i < 8; i++) {
+    const d = depthAt(dep, sx + КРУГ[i][0] * k, sy + КРУГ[i][1] * k);
+    if (d !== Infinity && порог <= d) return true;
+  }
+  return false;
+}
+const КРУГ = Array.from({ length: 8 }, (_, i) => [Math.cos(i * Math.PI / 4), Math.sin(i * Math.PI / 4)]);
+
+/** Пикселей экрана на тексель у треугольника t — по площадям там и там. */
+export function пикселейНаТексель(cache, S, t, mvp, W, H) {
+  const { pos, uv, idx } = cache;
+  const e = mvp, x = [0, 0, 0], y = [0, 0, 0];
+  for (let c = 0; c < 3; c++) {
+    const i = idx[t * 3 + c] * 3, X = pos[i], Y = pos[i + 1], Z = pos[i + 2];
+    const w = e[3] * X + e[7] * Y + e[11] * Z + e[15];
+    if (w <= 1e-6) return 1;
+    x[c] = ((e[0] * X + e[4] * Y + e[8] * Z + e[12]) / w) * 0.5 * W;
+    y[c] = ((e[1] * X + e[5] * Y + e[9] * Z + e[13]) / w) * 0.5 * H;
+  }
+  const a = idx[t * 3] * 2, b = idx[t * 3 + 1] * 2, d = idx[t * 3 + 2] * 2;
+  const uvA = Math.abs((uv[b] - uv[a]) * (uv[d + 1] - uv[a + 1]) - (uv[d] - uv[a]) * (uv[b + 1] - uv[a + 1])) * S * S;
+  const scr = Math.abs((x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]));
+  return uvA > 1e-9 ? Math.sqrt(scr / uvA) : 1;
 }
 
 /* ── Растеризация треугольника в тексели ───────────────────────── */
@@ -78,9 +131,11 @@ function distSeg2(px, py, ax, ay, bx, by) {
  * которой этот тексель соответствует.
  *
  * @param {function(number, number, number, number, number, number):void} cb
- *        (p, X, Y, Z, x, y)
+ *        (p, X, Y, Z, x, y, край)
+ * @param {boolean} [сКраем] у текселя полосы PAD отдать и `край` — ближайшую
+ *        точку самого треугольника [X, Y, Z]; у остальных он null
  */
-export function rasterTri(cache, S, t, cb) {
+export function rasterTri(cache, S, t, cb, сКраем = false) {
   const { pos, uv, idx } = cache;
   const i0 = idx[t * 3], i1 = idx[t * 3 + 1], i2 = idx[t * 3 + 2];
 
@@ -129,6 +184,7 @@ export function rasterTri(cache, S, t, cb) {
       let l0 = ((v1 - v2) * (px - u2) + (u2 - u1) * (py - v2)) * inv;
       let l1 = ((v2 - v0) * (px - u2) + (u0 - u2) * (py - v2)) * inv;
       let l2 = 1 - l0 - l1;
+      let край = null;
 
       if (l0 < 0 || l1 < 0 || l2 < 0) {
         // Тексель за краем треугольника. Оставляем его, только если он в
@@ -150,6 +206,7 @@ export function rasterTri(cache, S, t, cb) {
           const cu = b0 * u0 + b1 * u1 + b2 * u2;
           const cv = b0 * v0 + b1 * v1 + b2 * v2;
           далеко = (px - cu) ** 2 + (py - cv) ** 2 > PAD * PAD;
+          if (сКраем) край = [b0 * a0x + b1 * a1x + b2 * a2x, b0 * a0y + b1 * a1y + b2 * a2y, b0 * a0z + b1 * a1z + b2 * a2z];
         }
         // 🔴 Тексель в пикселе от треугольника берём всегда — по точному
         // расстоянию до стороны. Видеокарта при выборке подмешивает соседние
@@ -170,7 +227,7 @@ export function rasterTri(cache, S, t, cb) {
          l0 * a0x + l1 * a1x + l2 * a2x,
          l0 * a0y + l1 * a1y + l2 * a2y,
          l0 * a0z + l1 * a1z + l2 * a2z,
-         x, y);
+         x, y, край);
     }
   }
 }
@@ -465,7 +522,7 @@ export class Stroke {
    *           (аппликация на одну деталь)
    */
   stampProjected(mvp, viewW, viewH, stencil, viewDir, brush = DEFAULT_BRUSH, frontOnly = true, more = {}) {
-    const { faceNormal, triCount, pos, uv, idx } = this.cache;
+    const { faceNormal, triCount, pos, idx } = this.cache;
     const S = this.target.size;
     const acc = this.acc;
     const rect = emptyRect();
@@ -475,7 +532,6 @@ export class Stroke {
     const clip = more.clip || null;
     const dep = more.depth || null;
     const only = more.tris || null;
-    const m = dep ? dep.mv : null;
     const colored = !!stencil.colored;
     const out = [0, 0, 0];
     if (colored && !this.tint) this.tint = new Uint8ClampedArray(S * S * 3);
@@ -507,36 +563,25 @@ export class Stroke {
       }
 
       // Пикселей экрана на тексель — по площадям треугольника там и там.
-      let k = 1;
-      if (colored && !behind) {
-        const a0 = idx[t * 3] * 2, a1 = idx[t * 3 + 1] * 2, a2 = idx[t * 3 + 2] * 2;
-        const uvArea = Math.abs((uv[a1] - uv[a0]) * (uv[a2 + 1] - uv[a0 + 1]) -
-                                (uv[a2] - uv[a0]) * (uv[a1 + 1] - uv[a0 + 1])) * S * S;
-        const scrArea = Math.abs((sx3[1] - sx3[0]) * (sy3[2] - sy3[0]) - (sx3[2] - sx3[0]) * (sy3[1] - sy3[0]));
-        k = uvArea > 1e-9 ? Math.sqrt(scrArea / uvArea) : 1;
-      }
+      const k = (colored || dep) && !behind ? пикселейНаТексель(this.cache, S, t, e, viewW, viewH) : 1;
 
-      rasterTri(this.cache, S, t, (p, X, Y, Z, px, py) => {
+      rasterTri(this.cache, S, t, (p, X, Y, Z, px, py, край) => {
         const w = e[3] * X + e[7] * Y + e[11] * Z + e[15];
         if (w <= 1e-6) return;                      // точка за камерой
         const sx = (((e[0] * X + e[4] * Y + e[8] * Z + e[12]) / w) * 0.5 + 0.5) * viewW;
         const sy = ((-((e[1] * X + e[5] * Y + e[9] * Z + e[13]) / w)) * 0.5 + 0.5) * viewH;
 
-        if (dep) {
-          // Глубина точки против того, что видно в этом месте экрана. Наклон
-          // грани допуском не покрываем: его уже берёт дальняя из четырёх
-          // клеток снимка. Допуск по углу пропускал торс за рукой — у граней
-          // вкось он доходил до 5 см.
-          const z = -(m[2] * X + m[6] * Y + m[10] * Z + m[14]);
-          if (z > depthAt(dep, sx, sy) + dep.tol + dep.pxAt(z)) return;
-        }
-
         const a = stencil(sx, sy, out, k) * flow * 255;
         if (a <= acc[p]) return;
+        // Глубина точки против того, что видно в этом месте экрана. Наклон
+        // грани допуском не покрываем: его уже берёт дальняя из четырёх
+        // клеток снимка. Допуск по углу пропускал торс за рукой — у граней
+        // вкось он доходил до 5 см.
+        if (dep && !виднаСпереди(dep, e, viewW, viewH, X, Y, Z, край, k)) return;
         acc[p] = a;
         if (colored) { tint[p * 3] = out[0]; tint[p * 3 + 1] = out[1]; tint[p * 3 + 2] = out[2]; }
         expand(rect, px, py);
-      });
+      }, !!dep);
     }
 
     if (isEmptyRect(rect)) return false;

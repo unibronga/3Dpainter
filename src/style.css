@@ -125,7 +125,7 @@ button, input, select { font: inherit; color: inherit; }
    поверх холстов масштабируются снова, сами по себе. */
 body { zoom: var(--ui); }
 #panes { zoom: calc(1 / var(--ui)); }
-#view-overlay, #view-bar, #model-info, #uv-head, #drop-hint { zoom: var(--ui); }
+.refs, #view-overlay, #view-bar, #model-info, #uv-head, #drop-hint { zoom: var(--ui); }
 
 /* ── Каркас ───────────────────────────────────────────────────── */
 
@@ -265,7 +265,7 @@ input[type=range]:hover::-webkit-slider-thumb { background: var(--accent); }
 
 /* ── Центральная область: вьюпорт + развёртка ─────────────────── */
 
-#panes { display: flex; min-width: 0; overflow: hidden; }
+#panes { display: flex; min-width: 0; overflow: hidden; position: relative; }
 
 /* container-type: полоска параметров перестраивается по ширине самого
    вьюпорта — она меняется от развёртки и правой панели, а не от окна. */
@@ -1902,3 +1902,40 @@ input[type=range]:hover::-webkit-slider-thumb { background: var(--accent); }
 }
 .set-mcp-btns { display: flex; gap: 6px; margin-bottom: 4px; }
 .set-hint.bad { color: var(--danger); }
+.set-folders-t { margin-top: 14px; }
+.set-folders { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
+.set-folder {
+  display: flex; align-items: center; gap: 6px;
+  padding: 4px 4px 4px 8px;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 5px;
+}
+.set-folder-p { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 11.5px; color: var(--text); user-select: text; }
+.set-folder-x { flex: none; width: 22px; height: 22px; border: none; border-radius: 4px; background: none; color: var(--text-dim); cursor: pointer; font-size: 15px; }
+.set-folder-x:hover { background: var(--panel-3); color: var(--danger); }
+
+/* ── Референсы: карточка в углу вьюпорта ───────────────────────── */
+
+.refs {
+  position: absolute; left: 12px; bottom: 12px; z-index: 18;
+  width: 210px; max-height: calc(100% - 140px);
+  display: flex; flex-direction: column;
+  background: var(--panel-3); border: 1px solid var(--line); border-radius: 10px;
+  overflow: hidden; box-shadow: 0 6px 22px #0004;
+}
+.refs[hidden] { display: none; }
+.refs.big { width: min(480px, 45%); }
+.refs-head { display: flex; align-items: center; flex: none; }
+.refs-toggle {
+  flex: 1; min-width: 0; text-align: left; border: none; background: none; cursor: pointer;
+  padding: 7px 10px; font-size: 12px; font-weight: 600; color: var(--text);
+}
+.refs-x { border: none; background: none; color: var(--text-dim); width: 28px; height: 28px; cursor: pointer; font-size: 15px; }
+.refs-x:hover { color: var(--danger); }
+.refs-img { display: block; width: 100%; min-height: 0; flex: 0 1 auto; object-fit: contain; background: var(--well); cursor: zoom-in; }
+.refs.big .refs-img { cursor: zoom-out; }
+.refs-strip { display: flex; gap: 4px; padding: 5px; overflow-x: auto; flex: none; }
+.refs-strip[hidden] { display: none; }
+.refs-thumb { flex: none; width: 34px; height: 34px; border: 1px solid var(--line); border-radius: 5px; background: var(--well) center / cover; cursor: pointer; padding: 0; }
+.refs-thumb.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.refs.closed { width: auto; }
+.refs.closed .refs-img, .refs.closed .refs-strip, .refs.closed .refs-x { display: none; }

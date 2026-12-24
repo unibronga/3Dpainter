@@ -109,6 +109,11 @@ export async function withBusy(ключ, дело, ...значения) {
   }
 }
 
+/** Чем занята программа: ключ надписи и сама надпись; null — свободна. */
+export function busyState() {
+  return глубина > 0 ? { key: ключПодписи, text: подпись?.textContent || '' } : null;
+}
+
 /** Сменить надпись, не закрывая индикатор: у длинной работы бывают этапы. */
 export function busyNote(ключ, ...значения) {
   if (!подпись) return;

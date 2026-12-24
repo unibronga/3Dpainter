@@ -14,6 +14,7 @@ build/*
 CLAUDE.md
 PLAN.md
 SESSIONS.md
+handoff/
 
 # Системное
 .DS_Store

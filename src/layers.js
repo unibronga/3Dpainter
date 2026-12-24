@@ -46,6 +46,11 @@ export class Layer {
     // вырезками по прямоугольнику лица (`face.js`). Красится только по
     // граням лица (`PaintTarget.faceMask`).
     this.slot = null;
+    // Кто завёл слой: 'ai' — Claude по MCP, null — человек. Свои слои ИИ
+    // переименовывает и удаляет, чужие — нет. `touched` — человек поработал
+    // на слое ИИ: с этого момента слой для ИИ тоже чужой.
+    this.by = null;
+    this.touched = false;
   }
 
   ensureMask(size) {
@@ -298,9 +303,13 @@ export class History {
     // Перед применением шага: правка выражения лица лежит в рабочем слое,
     // и прежде чем её откатить, надо показать то выражение, которое правили.
     this.beforeRestore = null;
+    // Кто сейчас правит ('owner' | 'ai') и что сделать с новым шагом.
+    this.author = () => 'owner';
+    this.onPush = null;
   }
 
   push(entry) {
+    this.onPush?.(entry);
     // Новая правка после отмены обрубает всё, что было впереди.
     this.entries.length = this.index + 1;
     this.entries.push(entry);
@@ -313,6 +322,7 @@ export class History {
     if (!this.canUndo) return false;
     this.beforeRestore?.(this.entries[this.index]);
     restore(this.entries[this.index], 'before');
+    this.entries[this.index].undoneBy = this.author();
     this.index -= 1;
     this._changed();
     return true;
@@ -330,7 +340,7 @@ export class History {
   /** Перейти к состоянию после шага i (-1 — исходное). */
   goto(i) {
     const target = Math.max(-1, Math.min(this.entries.length - 1, i));
-    while (this.index > target) { this.beforeRestore?.(this.entries[this.index]); restore(this.entries[this.index], 'before'); this.index -= 1; }
+    while (this.index > target) { this.beforeRestore?.(this.entries[this.index]); restore(this.entries[this.index], 'before'); this.entries[this.index].undoneBy = this.author(); this.index -= 1; }
     while (this.index < target) { this.index += 1; this.beforeRestore?.(this.entries[this.index]); restore(this.entries[this.index], 'after'); }
     this._changed();
   }

@@ -595,6 +595,8 @@ export class Viewport {
    * а что нет — меш без развёртки красить нечем, об этом надо сказать вслух.
    */
   setModel(object3D, name = t('model.default')) {
+    // Последнее слово перед заменой: бросит исключение — прежняя модель останется.
+    this.beforeReplace?.();
     // Новая модель — значит, прежняя работа закрыта (задание LevelMaker в том числе).
     this.onModelReplaced?.();
     this.clearModel();
@@ -1666,14 +1668,15 @@ export class Viewport {
    *   data — сверху вниз, клеток w×h; k — клеток на CSS-пиксель;
    *   mvFor(mesh) — элементы матрицы «меш → вид»
    */
-  depthSnapshot(only = null) {
+  depthSnapshot(only = null, view = null) {
     if (!this.model || !this.renderer.extensions.has('EXT_color_buffer_float')) return null;
+    // Кадр — экран человека или снимок ИИ (`view`: своя камера и размер).
     const canvas = this.renderer.domElement;
     const k = 2;
-    const w = (canvas.clientWidth | 0) * k, h = (canvas.clientHeight | 0) * k;
+    const w = ((view ? view.W : canvas.clientWidth) | 0) * k, h = ((view ? view.H : canvas.clientHeight) | 0) * k;
     if (w < 2 || h < 2) return null;
 
-    const cam = this.camera;
+    const cam = view ? view.cam : this.camera;
     cam.updateMatrixWorld();
     this.model.updateMatrixWorld(true);
 
@@ -1789,12 +1792,16 @@ export class Viewport {
     const hits = this.raycaster.intersectObjects(this.paintables.map((p) => p.mesh), false);
     if (!hits.length) return null;
     const hit = hits[0];
-    const mesh = hit.object;
+    return this.hitInfo(hit, hit.object, this.camera);
+  }
+
+  /** Всё, что нужно кисти о попадании луча: место, взгляд и оси экрана в осях меша. */
+  hitInfo(hit, mesh, camera) {
     const entry = this.paintables.find((p) => p.mesh === mesh);
     if (!entry) return null;
 
     const local = mesh.worldToLocal(hit.point.clone());
-    const camLocal = mesh.worldToLocal(this.camera.position.clone());
+    const camLocal = mesh.worldToLocal(camera.position.clone());
     const viewDir = local.clone().sub(camLocal).normalize();
 
     const scale = mesh.getWorldScale(new THREE.Vector3());
@@ -1808,8 +1815,8 @@ export class Viewport {
     // у круга направления нет, а квадрат должен стоять ровно по экрану.
     const inv = new THREE.Matrix3().setFromMatrix4(mesh.matrixWorld).invert();
     const basis = {
-      right: new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).applyMatrix3(inv).normalize(),
-      up: new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1).applyMatrix3(inv).normalize(),
+      right: new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0).applyMatrix3(inv).normalize(),
+      up: new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1).applyMatrix3(inv).normalize(),
     };
 
     return {

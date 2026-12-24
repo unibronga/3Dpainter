@@ -12,7 +12,7 @@
  * тексель спрашивает, куда он проецируется, — так же, как печатаются фигуры.
  */
 
-import { rasterTri } from './painter.js';
+import { rasterTri, виднаСпереди, пикселейНаТексель } from './painter.js';
 
 /** Режимы сложения нового контура с тем, что уже выделено. */
 export const SEL_MODES = ['new', 'add', 'sub', 'and'];
@@ -52,9 +52,11 @@ export function rasterPolygon(pts, W, H) {
  * @param {number[]} mvp элементы матрицы «модель → экран»
  * @param {Uint8Array} cover экранная маска W×H
  * @param {{x,y,z}} viewDir направление взгляда в осях меша
+ * @param {object} [more] depth — снимок глубины (`viewport.depthSnapshot` с `mv` меша):
+ *   брать только видимое спереди; tris — только отмеченные грани
  * @returns {Uint8Array|null} маска текселей, либо null, если ничего не попало
  */
-export function projectCover(cache, S, mvp, W, H, cover, viewDir, frontOnly) {
+export function projectCover(cache, S, mvp, W, H, cover, viewDir, frontOnly, { depth = null, tris = null } = {}) {
   const { faceNormal, triCount } = cache;
   const out = new Uint8Array(S * S);
   const e = mvp;
@@ -62,19 +64,22 @@ export function projectCover(cache, S, mvp, W, H, cover, viewDir, frontOnly) {
   let any = false;
 
   for (let t = 0; t < triCount; t++) {
+    if (tris && !tris[t]) continue;
     if (frontOnly) {
       const d = faceNormal[t * 3] * vx + faceNormal[t * 3 + 1] * vy + faceNormal[t * 3 + 2] * vz;
       if (d >= 0) continue;
     }
-    rasterTri(cache, S, t, (p, X, Y, Z) => {
+    const k = depth ? пикселейНаТексель(cache, S, t, e, W, H) : 0;
+    rasterTri(cache, S, t, (p, X, Y, Z, _x, _y, край) => {
       const w = e[3] * X + e[7] * Y + e[11] * Z + e[15];
       if (w <= 1e-6) return;
       const sx = ((((e[0] * X + e[4] * Y + e[8] * Z + e[12]) / w) * 0.5 + 0.5) * W) | 0;
       const sy = (((-((e[1] * X + e[5] * Y + e[9] * Z + e[13]) / w)) * 0.5 + 0.5) * H) | 0;
       if (sx < 0 || sy < 0 || sx >= W || sy >= H) return;
       const a = cover[sy * W + sx];
-      if (a > out[p]) { out[p] = a; any = true; }
-    });
+      if (a <= out[p] || (depth && !виднаСпереди(depth, e, W, H, X, Y, Z, край, k))) return;
+      out[p] = a; any = true;
+    }, !!depth);
   }
   return any ? out : null;
 }

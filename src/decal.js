@@ -29,19 +29,24 @@ const MAX_SIDE = 2048;
 export async function loadDecalImage(file) {
   const bitmap = await createImageBitmap(file);
   const k = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
-  let w = Math.max(1, Math.round(bitmap.width * k));
-  let h = Math.max(1, Math.round(bitmap.height * k));
+  const w = Math.max(1, Math.round(bitmap.width * k));
+  const h = Math.max(1, Math.round(bitmap.height * k));
 
-  let src = document.createElement('canvas');
+  const src = document.createElement('canvas');
   src.width = w; src.height = h;
   const ctx = src.getContext('2d', { willReadFrequently: true });
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(bitmap, 0, 0, w, h);
   bitmap.close?.();
-  const canvas = src;               // полный размер — для проекции на видеокарте
-  const url = src.toDataURL('image/png');
+  return decalFromCanvas(file.name, src);
+}
 
-  const levels = [{ w, h, data: ctx.getImageData(0, 0, w, h).data }];
+/** Та же картинка, но уже нарисованная на холсте: надпись для ИИ. */
+export function decalFromCanvas(name, canvas) {   // canvas — полный размер, он же для проекции на видеокарте
+  let src = canvas, w = canvas.width, h = canvas.height;
+  const url = canvas.toDataURL('image/png');
+
+  const levels = [{ w, h, data: canvas.getContext('2d').getImageData(0, 0, w, h).data }];
   while (w > 1 || h > 1) {
     const nw = Math.max(1, w >> 1), nh = Math.max(1, h >> 1);
     const c = document.createElement('canvas');
@@ -52,7 +57,7 @@ export async function loadDecalImage(file) {
     levels.push({ w: nw, h: nh, data: cx.getImageData(0, 0, nw, nh).data });
     src = c; w = nw; h = nh;
   }
-  return { name: file.name, w: levels[0].w, h: levels[0].h, url, canvas, levels };
+  return { name, w: levels[0].w, h: levels[0].h, url, canvas, levels };
 }
 
 /* ── Углы → картинка ───────────────────────────────────────────── */

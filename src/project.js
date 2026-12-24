@@ -13,6 +13,7 @@
  *                    …/rough.bin, metal.bin, opac.bin, mask.bin
  *   face/tris.bin                 грани лица (1 байт на треугольник), если лицо задано
  *   face/<слот>/<n>/rgba.bin …    выражения лица — вырезки по прямоугольнику лица
+ *   refs/<n>                      референсы — картинки байт в байт, как приложили
  *
  * 🔴 Геометрия хранится вместе с развёрткой, а не исходный файл модели. Если
  * развёртку строила программа, а построитель в новой версии поменяется,
@@ -46,8 +47,19 @@ export function isProject(имя) {
  * @param {string} о.app            версия программы
  * @returns {Uint8Array} содержимое файла
  */
-export function packProject({ modelGLB, meta, meshes, app, files = {} }) {
-  const файлы = { 'model.glb': [modelGLB, { level: 0 }] };   // GLB уже плотный
+export function packProject({ modelGLB, ...о }) {
+  const { meta, files } = describeProject(о);
+  files['project.json'] = strToU8(JSON.stringify(meta, null, 1));
+  return zipSync({ 'model.glb': [modelGLB, { level: 0 }], ...files }, { level: 6 });   // GLB уже плотный
+}
+
+/**
+ * То же описание и файлы карт, но без упаковки: ими же покраска переходит на
+ * новую версию модели (`обновитьМодель` в main.js), не проходя через zip.
+ * @returns {{meta: object, files: Object<string, Uint8Array>}}
+ */
+export function describeProject({ meta, meshes, app, files = {} }) {
+  const файлы = {};
   for (const [путь, байты] of Object.entries(files)) файлы[путь] = байты;
   const описание = {
     format: FORMAT, version: VERSION, app, savedAt: new Date().toISOString(),
@@ -64,12 +76,12 @@ export function packProject({ modelGLB, meta, meshes, app, files = {} }) {
           имена[ключ] = путь + ключ + '.bin';
         }
         return { name: L.name, auto: L.auto, visible: L.visible, opacity: L.opacity, blend: L.blend,
-          variant: L.variant ?? null, slot: L.slot ?? null, expr: L.slot ? L.expr : undefined, files: имена };
+          variant: L.variant ?? null, slot: L.slot ?? null, expr: L.slot ? L.expr : undefined,
+          by: L.by || undefined, touched: L.touched || undefined, files: имена };
       }),
     })),
   };
-  файлы['project.json'] = strToU8(JSON.stringify(описание, null, 1));
-  return zipSync(файлы, { level: 6 });
+  return { meta: описание, files: файлы };
 }
 
 /**

@@ -89,7 +89,7 @@ async function разобратьОчередь() {
       // Проект или модель — как при перетаскивании.
       try {
         const bytes = new Uint8Array(await require('node:fs/promises').readFile(файл));
-        win.webContents.send('host:open-file', { name: path.basename(файл), bytes });
+        win.webContents.send('host:open-file', { name: path.basename(файл), bytes, path: файл });
       } catch (e) { console.error('[paint-tool] не открыть', файл, e.message); }
       continue;
     }
@@ -330,10 +330,25 @@ app.whenReady().then(async () => {
     file: path.join(app.getPath('userData'), 'mcp.json'),
     page: () => (win && !win.isDestroyed() ? win.webContents : null),
     version: app.getVersion(),
+    companions: companionsOf,
+    // Записанное ИИ помнится как выбранное человеком: плашка показывает его
+    // в Finder, а ⌘S у проекта пишет в тот же файл.
+    written: (p, kind) => ({ ...вернутьИтог(p, kind), place: kind === 'file' ? запомнить(p, 'file') : null }),
+    timeout: +process.env.PAINT_TOOL_MCP_TIMEOUT || undefined,
   });
   ipcMain.handle('mcp:state', () => mcp.state());
   ipcMain.handle('mcp:set-enabled', (_e, on) => mcp.setEnabled(on));
   ipcMain.handle('mcp:new-key', () => mcp.newKey());
+  // Разрешённые папки: добавляет человек системным окном, не страница путём.
+  ipcMain.handle('mcp:add-folder', async (e) => {
+    const r = ТЕСТ ? { filePaths: [ТЕСТ] } : await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), { properties: ['openDirectory', 'createDirectory'] });
+    return r.canceled || !r.filePaths[0] ? mcp.state() : mcp.addFolder(r.filePaths[0]);
+  });
+  ipcMain.handle('mcp:remove-folder', (_e, p) => mcp.removeFolder(p));
+  // Файлы команд ИИ — по номеру билета (`mcp-files.cjs`).
+  ipcMain.handle('mcp:read', (_e, id, k) => mcp.files.read(id, k));
+  ipcMain.handle('mcp:write-file', (_e, id, что, bytes) => mcp.files.writeFile(id, что, bytes));
+  ipcMain.handle('mcp:write-folder', (_e, id, files) => mcp.files.writeFolder(id, files));
   ipcMain.handle('model:companions', (_e, p) => companionsOf(p));
 
   /*
@@ -363,7 +378,7 @@ app.whenReady().then(async () => {
   // Для проверок: системное окно скриптом не нажать — место «выбирается» само,
   // а «Показать в Finder» отвечает путём, не открывая окон.
   const ТЕСТ = process.env.PAINT_TOOL_TEST_PICK || '';
-  const вернутьИтог = (p, kind) => ({ id: запомнить(p, 'written'), name: path.basename(p), parent: path.basename(path.dirname(p)), kind });
+  const вернутьИтог = (p, kind) => ({ id: запомнить(p, 'written'), name: path.basename(p), parent: path.basename(path.dirname(p)), path: p, kind });
 
   ipcMain.handle('files:pick-folder', async (e) => {
     if (ТЕСТ) return { id: запомнить(ТЕСТ, 'folder'), name: path.basename(ТЕСТ) };

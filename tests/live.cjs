@@ -20,7 +20,9 @@ module.exports = function live({ tmp, env = {} }) {
   const порт = 9400 + Math.floor(Math.random() * 400);
 
   function запустить(аргументы = []) {
-    const p = spawn(ELECTRON, [ROOT, ...аргументы, `--remote-debugging-port=${порт}`], {
+    // PAINT_TOOL_APP — проверить собранную программу, а не исходники.
+    const собранная = process.env.PAINT_TOOL_APP;
+    const p = spawn(собранная || ELECTRON, [...(собранная ? [] : [ROOT]), ...аргументы, `--remote-debugging-port=${порт}`], {
       env: { ...process.env, PAINT_TOOL_USER_DATA: path.join(tmp, 'user'), ELECTRON_RUN_AS_NODE: '', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });

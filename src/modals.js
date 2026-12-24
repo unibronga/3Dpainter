@@ -1234,6 +1234,12 @@ export function createSettingsModal(api) {
     const новыйКлюч = elT('button', 'btn', 'settings.mcpNewKey');
     кнопки.append(копировать, новыйКлюч);
     блокИИ.append(elT('div', 'set-hint', 'settings.mcpCommand'), команда, кнопки, состояние);
+    // Папки, где ИИ читает и пишет файлы. Меняет их только человек: у ИИ
+    // такой команды нет, а «добавить» открывает системное окно выбора.
+    const папки = el('div', 'set-folders');
+    const добавить = elT('button', 'btn', 'settings.mcpAddFolder');
+    добавить.addEventListener('click', async () => показатьИИ(await хост.addFolder()));
+    блокИИ.append(elT('div', 'set-label set-folders-t', 'settings.mcpFolders'), elT('div', 'set-hint', 'settings.mcpFoldersHint'), папки, добавить);
     стрИИ.appendChild(блокИИ);
 
     let st = null;
@@ -1246,6 +1252,16 @@ export function createSettingsModal(api) {
       состояние.textContent = s.error ? t('settings.mcpError', s.error)
         : s.running ? t('settings.mcpRunning', s.url) : '';
       состояние.classList.toggle('bad', !!s.error);
+      папки.textContent = '';
+      if (!s.folders.length) папки.appendChild(el('div', 'set-hint', t('settings.mcpNoFolders')));
+      for (const p of s.folders) {
+        const строкаПапки = el('div', 'set-folder');
+        const крест = el('button', 'set-folder-x', '×');
+        крест.title = t('settings.mcpRemoveFolder');
+        крест.addEventListener('click', async () => показатьИИ(await хост.removeFolder(p)));
+        строкаПапки.append(el('span', 'set-folder-p', p), крест);
+        папки.appendChild(строкаПапки);
+      }
     };
     галкаИИ.addEventListener('change', async () => показатьИИ(await хост.setEnabled(галкаИИ.checked)));
     новыйКлюч.addEventListener('click', async () => показатьИИ(await хост.newKey()));

@@ -1,6 +1,6 @@
 /**
- * Мостик страницы к оболочке: три функции для галки «Разрешить ИИ» в
- * «Настройках», соседние файлы модели (.mtl и его картинки) и задания
+ * Мостик страницы к оболочке: доступ для ИИ (галка, ключ, папки, файлы его
+ * команд по номеру билета), соседние файлы модели (.mtl и его картинки) и задания
  * LevelMaker. Node странице не даём: только эти вызовы, по одному каналу
  * каждый. Файлы задания страница читает по номеру задания, не по пути.
  */
@@ -12,10 +12,17 @@ contextBridge.exposeInMainWorld('painterHost', {
     state: () => ipcRenderer.invoke('mcp:state'),
     setEnabled: (on) => ipcRenderer.invoke('mcp:set-enabled', !!on),
     newKey: () => ipcRenderer.invoke('mcp:new-key'),
+    addFolder: () => ipcRenderer.invoke('mcp:add-folder'),
+    removeFolder: (p) => ipcRenderer.invoke('mcp:remove-folder', p),
+    // Файлы команды ИИ: страница знает номер билета, пути проверяет оболочка.
+    read: (id, k) => ipcRenderer.invoke('mcp:read', id, k),
+    writeFile: (id, what, bytes) => ipcRenderer.invoke('mcp:write-file', id, what, bytes),
+    writeFolder: (id, files) => ipcRenderer.invoke('mcp:write-folder', id, files),
   },
   model: {
     // Путь к файлу знает только оболочка; страница отдаёт сам File.
     companions: (file) => ipcRenderer.invoke('model:companions', webUtils.getPathForFile(file)),
+    pathOf: (file) => webUtils.getPathForFile(file) || null,
   },
   // Файлы, которыми открыли программу: задание LevelMaker или модель/проект.
   host: {

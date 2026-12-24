@@ -222,7 +222,29 @@ a rendered view — find small leftover patches and see them numbered on a wiref
 or on the whole UV layout, undo its own steps, and render views to check its
 work. The server
 listens on `127.0.0.1` only, requires a key and is off by default; every AI
-fill is an ordinary undo step.
+step is an ordinary undo step.
+
+It has the hand tools too, the same ones you use: brush and eraser along paths,
+rectangles, ellipses, text, pictures, the lasso and the eyedropper, with the
+brush presets, materials and patterns of the library. It aims them at pixels of
+the view it has just rendered, or of the UV map. A selection you made limits
+the AI as well, and it does not change your selection without asking.
+
+It looks through the material library as a sheet of samples and paints with
+metal, wood, stone, glass, fabric and the rest, or with your own picture as a
+repeating texture. It sets the opacity and blend mode of layers, makes a face
+and draws its expressions, and turns the light and the view effects. Your
+layers and the expressions you drew are changed only with your permission.
+
+The AI can also take a model the whole way by itself: start a project from a
+model file, attach reference images (shown beside the model and kept in the
+project) and pick exact colours from them, paint, save, export for the game and
+close — and swap in a newer version of the same model with a skeleton or new
+clips without losing the paint. Your unsaved work is safe: while it is there,
+opening another model or closing is refused, and the AI can only discard its own
+changes. It reads and writes only in the folders listed in **Settings ▸ AI
+(MCP)** and never replaces an existing file unless told to. The window shows
+each step as “Claude: …”.
 
 **Painting from LevelMaker.** LevelMaker, the level editor of the game
 ELTARAX, opens its models in 3DPainter with one click: it writes a small job
@@ -310,9 +332,7 @@ exported as their own materials — and a single “Export for game”. `npm tes
 checks the round trip, in Blender too. Release notes: `docs/releases/`. Not
 yet done:
 
-- AI painting: brush strokes along surface points, brush and material presets.
-
-- Occlusion for the lasso: it still selects what is hidden behind the
+- Occlusion for your own lasso (the AI's has it): it still selects what is hidden behind the
   surface in front.
 - Layer reordering and duplication; symmetry, straight-line strokes, stroke
   stabilization.

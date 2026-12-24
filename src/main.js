@@ -20,18 +20,21 @@ import { createBrushModal, createMaterialModal, createHelpModal,
 import { createLevelMaker } from './levelmaker.js';
 import { LEVELS_OFF } from './effects.js';
 import { createMcpTools } from './mcp.js';
+import { trisMask } from './mcp-draw.js';
+import { createReferences } from './references.js';
+import { matchModels } from './model-match.js';
 import значокПрограммы from './app-icon.png';
 import { drawMaterialBall } from './matball.js';
 import { t, setLang, getLang, onLangChange, applyDOM, LANGS } from './i18n.js';
-import { acceptAttribute, isSupported, isSidecar, extensionOf, exportGLTF, exportOBJ, exportGeometryGLB } from './formats.js';
-import { packProject, unpackProject, isProject, PROJECT_EXT } from './project.js';
+import { acceptAttribute, isSupported, isSidecar, extensionOf, parseModel, exportGLTF, exportOBJ, exportGeometryGLB } from './formats.js';
+import { packProject, describeProject, unpackProject, isProject, PROJECT_EXT } from './project.js';
 import { version as APP_VERSION } from '../package.json';
 import { createWelcome } from './welcome.js';
 import { addRecent, recentId, setThumb } from './recent.js';
-import { withBusy, busyNote } from './busy.js';
+import { withBusy, busyNote, busyState } from './busy.js';
 import { rasterPolygon, projectCover, combine, isEmpty, outline } from './selection.js';
 import { initTooltips } from './tooltip.js';
-import { canSaveToFolder, pickFolder, writeToFolder, pickFile, writeFile, canReveal, reveal, downloadBlob, canvasBlob, safeName } from './savefiles.js';
+import { canSaveToFolder, pickerOpen, pickFolder, writeToFolder, pickFile, writeFile, canReveal, reveal, downloadBlob, canvasBlob, safeName } from './savefiles.js';
 import { showSaved, showSaveFailed, toastState } from './toast.js';
 import { EXPRESSIONS, SLOTS, faceMaskOf, trisFromSelection, cropLayer, putCrop, cropIsEmpty, buildAtlas, faceDescription } from './face.js';
 import { zoneNameProblem, freeZoneName, countTris, subtractTris } from './zones.js';
@@ -103,8 +106,42 @@ const state = {
   painted: false,
 };
 
+/*
+ * Несохранённое — с автором: правки человека и правки ИИ (MCP) помнятся
+ * порознь. Свои ИИ вправе выбросить, человека — никогда (`mcp-project.js`).
+ *
+ * `state.unsaved = true` записывается на того, кто правит сейчас: обычно это
+ * человек, внутри `отИИ()` — ИИ. `false` — сохранено всё.
+ */
+const несохранено = { owner: false, ai: false };
+let автор = 'owner';
+let правка = 0;             // растёт с каждой правкой: заметить те, что пришли, пока шла запись
+Object.defineProperty(state, 'unsaved', {
+  enumerable: true,
+  get: () => несохранено.owner || несохранено.ai,
+  set: (v) => {
+    if (v) { несохранено[автор] = true; правка += 1; } else { несохранено.owner = несохранено.ai = false; }
+  },
+});
+/** Правка от имени ИИ. Только синхронная: между кадрами красит человек. */
+function отИИ(дело) {
+  const было = автор;
+  автор = 'ai';
+  try { return дело(); } finally { автор = было; }
+}
+
 const viewport = new Viewport($('viewport'));
 const history = new History(40);
+history.author = () => автор;
+// Человек поработал на слое ИИ — слой больше не только его.
+history.onPush = (e) => {
+  if (автор !== 'owner') return;
+  for (const x of e.group || [e]) {
+    if (x.layer?.by) x.layer.touched = true;
+    const строка = x.face && state.face?.list.find((s) => s.slot === x.face.slot && s.id === x.face.expr);
+    if (строка?.by) строка.touched = true;
+  }
+};
 
 /** meshUUID -> PaintTarget. У каждого меша своя текстура: развёртки совпадают. */
 const targets = new Map();
@@ -197,7 +234,8 @@ function медианаТекселей(cache, S) {
 /** Меньше стольких текселей на медианный треугольник — край заливки идёт лесенкой. */
 const МАЛО_ТЕКСЕЛЕЙ = 64;
 
-function buildTargets(paintables, имя = null) {
+/** @param {number} [размерПроекта] размер карт из проекта: слои лежат в нём байт в байт, правила ниже не при чём */
+function buildTargets(paintables, имя = null, размерПроекта = 0) {
   targets.forEach((t) => t.dispose());
   targets.clear();
 
@@ -206,7 +244,8 @@ function buildTargets(paintables, имя = null) {
   let size = state.texSizeManualFor === имя ? state.texSize : state.texSizeBase;
   let downgraded = false;
   let upgraded = false;
-  if (paintables.length > 8 && size > 512) { size = 512; downgraded = true; }
+  if (размерПроекта) size = размерПроекта;
+  else if (paintables.length > 8 && size > 512) { size = 512; downgraded = true; }
   // Плотная модель на мелкой текстуре: треугольнику достаётся пятно в
   // несколько пикселей, и край любой заливки вблизи идёт лесенкой (у
   // персонажа в 6953 трис — 20 текселей на медианный треугольник при 1024).
@@ -403,12 +442,16 @@ function addLayer(name) {
   eachTarget((t) => { t.activeIndex = над; t.addLayer(имя, state.activeVariant); });
   state.activeLayer = над + 1;
   eachTarget((t) => { t.activeIndex = state.activeLayer; });
+  if (автор === 'ai') eachTarget((t) => { t.activeLayer.by = 'ai'; });
+  state.unsaved = true;
   syncLayers();
 }
 
-function removeLayer() {
+/** @param {number} [i] номер слоя; без него — активный. Кнопка передаёт событие — его не берём. */
+function removeLayer(i) {
+  const k = typeof i === 'number' ? i : state.activeLayer;
   const L = refLayers();
-  const cur = L?.[state.activeLayer];
+  const cur = L?.[k];
   if (!cur) return;
   // Слои лица уходят только вместе с лицом — «Убрать лицо».
   if (cur.slot) { setStatusHint(t('face.layerLocked')); return; }
@@ -418,15 +461,35 @@ function removeLayer() {
   // Записи журнала держат ссылку на сам слой: после удаления они вели бы
   // правку в никуда. Чистим их, чтобы история не врала.
   const doomed = new Set();
-  eachTarget((t) => doomed.add(t.layers[state.activeLayer]));
+  eachTarget((t) => doomed.add(t.layers[k]));
   history.prune((e) => !(e.group || [e]).some((x) => doomed.has(x.layer)));
 
-  eachTarget((t) => t.removeLayer(state.activeLayer));
-  state.activeLayer = Math.max(0, state.activeLayer - 1);
+  eachTarget((t) => t.removeLayer(k));
+  if (k <= state.activeLayer) state.activeLayer = Math.max(0, state.activeLayer - 1);
+  state.unsaved = true;
   eachTarget((t) => { t.activeIndex = state.activeLayer; });
   поправитьАктивныйСлой();
+  viewport.syncTransparency();
   syncLayers();
   refreshUV();
+}
+
+/** Показать или спрятать слой — у всех мешей сразу. */
+function показатьСлой(i, vis) {
+  eachTarget((t) => { t.layers[i].visible = vis; t.compositeRect(null); });
+  state.unsaved = true;
+  viewport.syncTransparency();
+  syncLayers(); refreshUV();
+}
+
+function назватьСлой(i, name) {
+  eachTarget((t) => {
+    const L = t.layers[i];
+    L.name = name; L.auto = null;
+    if (автор === 'owner' && L.by) L.touched = true;
+  });
+  state.unsaved = true;
+  syncLayers();
 }
 
 function setActiveLayer(i) {
@@ -525,6 +588,7 @@ function addVariant() {
   if (куда < 0) куда = L.length;
   eachTarget((t) => { t.activeIndex = куда - 1; t.addLayer(null, v.id); });
   state.mapsOpen = new Set([v.id]);
+  state.unsaved = true;
   включитьВариант(v.id);
   setStatusHint(t('variants.created', имяВарианта(v)));
 }
@@ -535,6 +599,7 @@ function renameVariant(id) {
   const имя = prompt(t('variants.renamePrompt'), имяВарианта(v));
   if (!имя || !имя.trim()) return;
   v.name = имя.trim(); v.auto = null;
+  state.unsaved = true;
   syncLayers();
 }
 
@@ -551,6 +616,7 @@ function removeVariant(id) {
   history.prune((e) => !(e.group || [e]).some((x) => doomed.has(x.layer)));
   eachTarget((tg) => { tg.layers = tg.layers.filter((L) => L.variant !== id); });
   state.variants = state.variants.filter((x) => x.id !== id);
+  state.unsaved = true;
   state.mapThumbs.delete(id);
   state.mapsOpen.delete(id);
   state.activeLayer = Math.min(state.activeLayer, refLayers().length - 1);
@@ -620,8 +686,9 @@ function задатьЛицо(mesh, tris, source, materialName = null) {
     shown: { full: null, eyes: null, mouth: null },
     exprs: { full: new Map(), eyes: new Map(), mouth: new Map() },
     overlays: { full: new Map(), eyes: new Map(), mouth: new Map() },
-    list: [], current: null,
+    list: [], current: null, by: автор === 'ai' ? 'ai' : null,
   };
+  state.unsaved = true;
   // Слои лица — у всех мешей: номер слоя общий на модель.
   eachTarget(слоиЛица);
   // Грань — либо в лице, либо в зоне: лицо забирает свои грани из зон.
@@ -652,9 +719,11 @@ function убратьЛицо(тихо = false) {
   поправитьАктивныйСлой();
   if (state.zoneCurrent === 'face') state.zoneCurrent = null;
   state.faceEye = false;
+  state.unsaved = true;
   if (тихо) return;
-  syncLayers(); syncFace(); syncZones(); drawUVRows(); refreshUV();
+  панелиЛица();
 }
+function панелиЛица() { syncLayers(); syncFace(); syncZones(); drawUVRows(); refreshUV(); }
 
 function выбратьСлойЛица(slot) {
   const i = (refLayers() || []).findIndex((L) => L.slot === slot);
@@ -719,22 +788,23 @@ function добавитьВыражение(slot, имя) {
   if (!EXPRESSIONS.includes(id) && !(loadPrefs().faceExprs || []).includes(id)) {
     savePrefs({ faceExprs: [...(loadPrefs().faceExprs || []), id] });
   }
-  if (!f.list.some((x) => x.slot === slot && x.id === id)) f.list.push({ slot, id });
+  if (!f.list.some((x) => x.slot === slot && x.id === id)) { f.list.push({ slot, id, ...(автор === 'ai' ? { by: 'ai' } : {}) }); state.unsaved = true; }
   выбратьВыражение(slot, id);
   setStatusHint(t('face.exprAdded', `${t('face.' + slot)} · ${имяВыражения(id)}`));
   return true;
 }
 
-/** Удалить строку вместе с нарисованным. */
-function удалитьВыражение(slot, id) {
+/** Удалить строку вместе с нарисованным. `тихо` — без вопроса: ИИ своё удаляет сам. */
+function удалитьВыражение(slot, id, { тихо = false } = {}) {
   const f = state.face;
   if (!f) return;
-  if (нарисованные(slot).includes(id) && !confirm(t('face.confirmDeleteExpr', `${t('face.' + slot)} · ${имяВыражения(id)}`))) return;
+  if (!тихо && нарисованные(slot).includes(id) && !confirm(t('face.confirmDeleteExpr', `${t('face.' + slot)} · ${имяВыражения(id)}`))) return;
   if (decal.face) cancelDecal();
   if (f.shown[slot] === id) показатьВыражение(slot, null, { тихо: true });
   f.exprs[slot].delete(id);
   f.overlays[slot].delete(id);
   f.list = f.list.filter((x) => !(x.slot === slot && x.id === id));
+  state.unsaved = true;
   history.prune((e) => !(e.group || [e]).some((x) => x.face?.slot === slot && x.face?.expr === id));
   if (f.current?.slot === slot && f.current?.id === id) {
     f.current = null;
@@ -749,6 +819,7 @@ function удалитьВыражение(slot, id) {
 function включитьРот(on) {
   if (!state.face) return;
   state.face.mouth = on;
+  state.unsaved = true;
   eachTarget((tg) => { tg.layers.forEach((L) => { if (L.slot === 'mouth') L.visible = on; }); tg.compositeRect(null); });
   syncFace(); drawUVRows(); refreshUV();
 }
@@ -1107,6 +1178,7 @@ function обновитьЗону() {
   if (!грани) return false;
   if (грани.mesh !== z.mesh) { setStatusHint(t('zones.otherMesh', z.name)); return false; }
   z.tris = грани.tris;
+  z.by = null;                 // человек задал грани сам — зона теперь его
   const ушли = отнятьУЗон(z.mesh, z.tris, z);
   state.zoneCurrent = state.zones.indexOf(z);
   state.unsaved = true;
@@ -1146,6 +1218,7 @@ function переименоватьЗону(k, имя) {
   const беда = zoneNameProblem(имя, занятыеИмена(z));
   if (беда) { setStatusHint(t(беда, имя)); return false; }
   z.name = имя;
+  z.by = null;
   state.unsaved = true;
   syncZones();
   return true;
@@ -1618,11 +1691,12 @@ const FONTS = [
   { name: 'Impact', css: 'Impact, Haettenschweiler, sans-serif' },
 ];
 
-function renderText(text, fontPx) {
+/** @param {string} [краска] цвет букв: трафарету хватает белого, картинке нужен свой */
+function textCanvas(text, fontPx, семья, краска = '#fff') {
   const pad = Math.ceil(fontPx * 0.25);
   const c = document.createElement('canvas');
   const ctx = c.getContext('2d', { willReadFrequently: true });
-  const семейство = (FONTS.find((f) => f.name === state.shape.family) || FONTS[0]).css;
+  const семейство = (FONTS.find((f) => f.name === семья) || FONTS[0]).css;
   const font = `700 ${fontPx}px ${семейство}`;
 
   ctx.font = font;
@@ -1634,10 +1708,15 @@ function renderText(text, fontPx) {
   x.font = font;
   x.textAlign = 'center';
   x.textBaseline = 'middle';
-  x.fillStyle = '#fff';
+  x.fillStyle = краска;
   x.fillText(text, c.width / 2, c.height / 2);
 
-  return { data: x.getImageData(0, 0, c.width, c.height).data, w: c.width, h: c.height };
+  return c;
+}
+
+function renderText(text, fontPx) {
+  const c = textCanvas(text, fontPx, state.shape.family);
+  return { data: c.getContext('2d').getImageData(0, 0, c.width, c.height).data, w: c.width, h: c.height };
 }
 
 /**
@@ -1660,8 +1739,7 @@ function shapeStencil(kind, a, b) {
  * Матрица «локальные координаты меша → экран» и направление взгляда в осях
  * меша — по нему отбрасываются отвёрнутые грани.
  */
-function projectionFor(mesh) {
-  const cam = viewport.camera;
+function projectionFor(mesh, cam = viewport.camera) {
   cam.updateMatrixWorld();
   mesh.updateMatrixWorld();
   const mvp = new THREE.Matrix4()
@@ -1848,7 +1926,9 @@ function invertSelection() {
 }
 
 /** Показать выделение везде, где оно видно: на модели, в развёртке, в строке. */
+let выделил = 'owner';      // кто трогал выделение последним: чужое ИИ не сбрасывает
 function selectionChanged() {
+  выделил = автор;
   for (const [mesh, tg] of targets) viewport.setSelection(mesh, tg.selection, tg.size);
   syncSelectionOutline();
   $('sel-clear').disabled = !hasSelection();
@@ -2756,6 +2836,7 @@ function setColor(rgb) { setMaterial({ color: rgb, name: () => t('mat.paint') })
 /** Демо-модель — из меню и с начального экрана. */
 async function открытьДемо() {
   afterModelLoaded(await viewport.loadDemo());
+  файлы.demo = true;
 }
 
 /** Имя модели: у файла это его имя, у демо — подпись, зависящая от языка. */
@@ -2842,12 +2923,8 @@ function syncLayers() {
       setActiveLayer(i);
       viewport.syncTransparency(); drawUVRows(); refreshUV();
     },
-    onToggleVisible: (i) => {
-      const vis = !refLayers()[i].visible;
-      eachTarget((t) => { t.layers[i].visible = vis; t.compositeRect(null); });
-      syncLayers(); refreshUV();
-    },
-    onRenameLayer: (i, name) => { eachTarget((t) => { t.layers[i].name = name; t.layers[i].auto = null; }); syncLayers(); },
+    onToggleVisible: (i) => показатьСлой(i, !refLayers()[i].visible),
+    onRenameLayer: назватьСлой,
   });
 
   $('layer-count').textContent = state.variants.length > 1 ? String(state.variants.length) : '';
@@ -2862,15 +2939,23 @@ function syncLayers() {
 $('btn-layer-add').addEventListener('click', addLayer);
 $('btn-layer-del').addEventListener('click', removeLayer);
 $('layer-opacity').addEventListener('input', (e) => {
-  const v = +e.target.value / 100;
   $('layer-opacity-val').textContent = e.target.value + '%';
-  eachTarget((t) => { t.layers[state.activeLayer].opacity = v; t.compositeRect(null); });
-  scheduleUV();
+  свойстваСлоя(state.activeLayer, { opacity: +e.target.value / 100 });
 });
-function setBlend(v) {
-  eachTarget((t) => { t.layers[state.activeLayer].blend = v; t.compositeRect(null); });
-  $('layer-blend').value = v;
+/** Прозрачность и наложение слоя — у всех мешей сразу. */
+function свойстваСлоя(i, { opacity, blend }) {
+  eachTarget((t) => {
+    const L = t.layers[i];
+    if (opacity !== undefined) L.opacity = opacity;
+    if (blend !== undefined) L.blend = blend;
+    t.compositeRect(null);
+  });
+  if (targets.size) state.unsaved = true;
   scheduleUV();
+}
+function setBlend(v) {
+  свойстваСлоя(state.activeLayer, { blend: v });
+  $('layer-blend').value = v;
 }
 function currentBlend() {
   const L = refLayers();
@@ -2880,7 +2965,8 @@ $('layer-blend').addEventListener('change', (e) => setBlend(e.target.value));
 
 /* ── История ───────────────────────────────────────────────────── */
 
-history.onChange = () => { renderHistory(); syncHistoryButtons(); viewport.syncTransparency(); refreshUV(); if (state.face) { syncFace(); syncLayers(); } };
+// Отмена, возврат и переход по истории — тоже изменения: файл проекта прежний.
+history.onChange = () => { state.unsaved = true; renderHistory(); syncHistoryButtons(); viewport.syncTransparency(); refreshUV(); if (state.face) { syncFace(); syncLayers(); } };
 
 function renderHistory() {
   const list = $('history-list');
@@ -3285,6 +3371,7 @@ function applyPose(что) {
   else if (что === 'right') q = viewport.poseTurn(-90);
   else q = viewport.setPose(null);
   savePose(q);
+  state.unsaved = true;       // положение хранится и в проекте
   if (что === 'front' || что === 'up') viewport.setView('front');
   viewport.frameModel(true);
   syncViewUI();
@@ -3500,43 +3587,358 @@ onThemeChange(() => {
 
 /* ── ИИ: инструменты для MCP ───────────────────────────────────── */
 
+/** Приложенные картинки-образцы: видны рядом с моделью, живут в проекте. */
+const референсы = createReferences({ host: $('panes'), onChange: () => { state.unsaved = true; } });
+
 /**
  * Что страница даёт ИИ. Сервер живёт в оболочке Electron и зовёт
  * `window.__mcp.call(…)`; в браузере объект есть, но звать его некому.
  * Заливка ИИ — тот же `Stroke`, что у человека: шаг в истории, ⌘Z отменяет.
  */
-function aiFill(mesh, set, { color, roughness, metalness, alpha }, layer) {
-  const target = targets.get(mesh);
-  const cache = mesh.userData.paintCache;
-  if (!target || !cache) return;
-  target.activeIndex = layer ?? state.activeLayer;
-  const s = new Stroke(target, cache, {
-    channel: 'rgba', mode: 'paint', color, color2: color,
-    opacity: 1, alpha, roughness, metalness, pattern: { id: 'none' },
-  });
-  s.fillTriangles(set);
-  const entry = s.end('act.aiFill');
-  if (entry) history.push(entry);
-  target.activeIndex = state.activeLayer;
-  state.painted = state.unsaved = true;
-  viewport.syncTransparency();
-  refreshUV();
-  drawUVRow(mesh);
+function aiFill(mesh, set, material, layer) {
+  return aiDraw([{ mesh, draw: (s) => s.fillTriangles(set) }], { material, layer, label: 'act.aiFill' }).entry;
 }
+
+/**
+ * Любая правка ИИ в слое — одним шагом истории на все объекты.
+ * @param {{mesh, tris?: Uint8Array, draw: (s: Stroke) => void}[]} части
+ *   tris — за эти грани краска не выйдет
+ * @returns {{entry: object|null, texels: number, touched: {mesh, tris: number[]}[], meshes: object[]}}
+ *   touched — грани, чей центр закрашен: ими `find_patches` отличает задуманное
+ */
+function aiDraw(части, { mode = 'paint', material = null, layer, label }) {
+  return отИИ(() => {
+    const entries = [], touched = [], meshes = [];
+    let texels = 0;
+    for (const { mesh, tris, draw } of части) {
+      const target = targets.get(mesh);
+      const cache = mesh.userData.paintCache;
+      if (!target || !cache) continue;
+      const S = target.size;
+      target.activeIndex = layer ?? state.activeLayer;
+      const s = new Stroke(target, cache, { channel: 'rgba', mode, opacity: 1, ...(material || {}) });
+      if (tris) {
+        const m = trisMask(cache, S, tris);
+        if (s.sel) for (let p = 0; p < m.length; p++) m[p] = Math.min(m[p], s.sel[p]);
+        s.sel = m;
+      }
+      draw(s);
+      const entry = s.end(label);
+      target.activeIndex = state.activeLayer;
+      if (!entry) continue;
+      // Мазок мимо выделения след в накопителе оставляет, а краски не кладёт.
+      let n = 0;
+      for (let p = 0; p < s.acc.length; p++) if (s.acc[p] && (!s.sel || s.sel[p])) n++;
+      if (!n) continue;
+      const { uv, idx, triCount } = cache, грани = [];
+      for (let k = 0; k < triCount; k++) {
+        const a = idx[k * 3] * 2, b = idx[k * 3 + 1] * 2, c = idx[k * 3 + 2] * 2;
+        const p = target._offsetUV((uv[a] + uv[b] + uv[c]) / 3, (uv[a + 1] + uv[b + 1] + uv[c + 1]) / 3);
+        if (s.acc[p] >= 128 && (!s.sel || s.sel[p] >= 128)) грани.push(k);
+      }
+      entries.push(entry); touched.push({ mesh, tris: грани }); meshes.push({ mesh: mesh.name, texels: n });
+      texels += n;
+    }
+    const entry = entries.length > 1 ? { label, group: entries } : entries[0] || null;
+    if (entry) { entry.by = 'ai'; history.push(entry); state.painted = state.unsaved = true; }
+    viewport.syncTransparency();
+    refreshUV();
+    for (const { mesh } of touched) drawUVRow(mesh);
+    return { entry, texels, touched, meshes };
+  });
+}
+
+/** Какое выделение сейчас и чьё: доля текселей и грани, попавшие в него центром. */
+function выделениеДляИИ() {
+  if (!hasSelection()) return null;
+  let грани = 0;
+  for (const [mesh, tg] of targets) {
+    const { uv, idx, triCount } = mesh.userData.paintCache;
+    for (let k = 0; k < triCount; k++) {
+      const a = idx[k * 3] * 2, b = idx[k * 3 + 1] * 2, c = idx[k * 3 + 2] * 2;
+      if (tg.selection[tg._offsetUV((uv[a] + uv[b] + uv[c]) / 3, (uv[a + 1] + uv[b + 1] + uv[c + 1]) / 3)] >= 128) грани++;
+    }
+  }
+  return { by: выделил === 'ai' ? 'claude' : 'owner', triangles: грани };
+}
+
+/** Метров в текселе: у меша, а без него — у самого подробного. */
+function метровВТекселе(mesh = null) {
+  let w = Infinity;
+  for (const { mesh: m, cache } of viewport.paintables) {
+    if (mesh && m !== mesh) continue;
+    const x = текселМира(m, cache, targets.get(m)?.size || 1024);
+    if (x > 0 && x < w) w = x;
+  }
+  return Number.isFinite(w) ? w : 0;
+}
+
+/** Что мешает команде ИИ прямо сейчас — словами для ИИ; null — свободно. */
+function чемЗанято({ замена = false, правка: меняет = false } = {}) {
+  const b = busyState();
+  if (b) return b.text || b.key;
+  if (меняет || замена) {
+    if (stroke || shapeDrag || lasso) return 'the owner is drawing right now';
+    if (decal.face) return 'the owner is placing a picture on the face';
+  }
+  if (замена) {
+    if (decal.quad) return 'the owner is placing a picture (Decal tool) that is not applied yet';
+    if (pickerOpen()) return 'the owner has a file dialog open';
+    if (levelmaker.busy()) return 'a LevelMaker job is being received or sent';
+  }
+  return null;
+}
+
+/** Открыть файл, который назвал ИИ: тем же путём, что и человек. */
+async function открытьДляИИ({ name, bytes, path, companions = [] }, { проверить, имя = '' }) {
+  const срез = (b) => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+  const буфер = срез(bytes);
+  const соседи = new Map(companions.map((f) => [f.name.toLowerCase(), срез(f.data)]));
+  viewport.beforeReplace = проверить;
+  let открылось;
+  try { открылось = await openBuffer(буфер, name, соседи, path); } finally { viewport.beforeReplace = null; }
+  if (!открылось) throw new Error(`Could not open ${name}: ${ошибкаОткрытия || 'unknown reason'}`);
+  welcome.hide();
+  if (имя) {
+    // Имя проекта живёт с расширением, как у открытого файла: выгрузка его срезает.
+    modelName = lastReport.name = `${имя}.${extensionOf(name)}`;
+    syncStatusModel();
+  }
+  if (!isProject(name)) await rememberRecent(name, буфер, соседи);
+}
+
+/** Закрыть модель: окно остаётся пустым, как до открытия файла. */
+function закрытьПроект() {
+  viewport.onModelReplaced?.();
+  cancelDecal();
+  viewport.clearModel();
+  buildTargets([]);
+  modelKey = ''; modelName = ''; lastReport = null;
+  спрятатьПодсказкуПоложения();
+  перерисоватьПанели();
+}
+
+/** Записать проект туда, куда указала команда ИИ; дальше ⌘S пишет туда же. */
+async function сохранитьДляИИ(записать) {
+  return withBusy('busy.project', async () => {
+    const { байты, сохранено } = await собратьДляЗаписи();
+    const итог = await записать(байты);
+    projectHandle = { id: итог.place };
+    файлы.project = итог.path;
+    сохранено();
+    сообщитьОСохранении({ name: итог.name, parent: итог.parent, count: 1, reveal: итог.id });
+    return итог;
+  }, имяМодели());
+}
+
+/**
+ * Новая версия той же модели в открытом проекте: скелет и клипы — из файла,
+ * вся работа — прежняя. Сверка идёт до первой перемены: не та модель — проект
+ * не тронут.
+ * @returns {Promise<{report?: object}>} report — чем модели разошлись
+ */
+async function обновитьМодель({ name, bytes, path, companions = [] }) {
+  const срез = (b) => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+  return withBusy('busy.open', async () => {
+    const новая = await parseModel(срез(bytes), name, companions.length ? new Map(companions.map((f) => [f.name.toLowerCase(), срез(f.data)])) : null);
+    const сверка = await viewport.inFileSpace(() => matchModels(viewport.model, новая));
+    if (!сверка.ok) return { report: сверка.report };
+
+    busyNote('busy.prepare');
+    остановитьРазговор();
+    const было = { несохранено: { ...несохранено }, handle: projectHandle, файлы: { ...файлы }, имя: modelName, ключ: modelKey,
+      меши: viewport.paintables.map((p) => p.mesh), glb: await viewport.inFileSpace(() => exportGeometryGLB(viewport.model)) };
+    const работа = describeProject(описаниеРаботы());
+    const meta = JSON.parse(JSON.stringify(работа.meta));
+    const file = (п) => работа.files[п] || null;
+    // Порядок мешей в новом файле может быть другим — описание следует за ним.
+    const поНовому = (м) => {
+      const куда = (i) => сверка.order.indexOf(i);
+      return { ...м, meshes: сверка.order.map((i) => м.meshes[i]),
+        ...(м.face ? { face: { ...м.face, mesh: куда(м.face.mesh) } } : {}),
+        ...(м.zones ? { zones: м.zones.map((z) => ({ ...z, mesh: куда(z.mesh) })) } : {}) };
+    };
+    const поставить = (report, описание) => {
+      report.name = было.имя;
+      afterModelLoaded(report, было.ключ, meta.texSize);
+      наложитьРаботу(описание, file);
+      modelName = было.имя;
+      projectHandle = было.handle;
+      Object.assign(файлы, было.файлы);
+      Object.assign(несохранено, было.несохранено);
+      syncStatusModel();
+    };
+    try {
+      поставить(viewport.setModel(новая, было.имя), поНовому(meta));
+    } catch (err) {
+      поставить(await viewport.loadFile(срез(было.glb), 'model.glb'), meta);
+      throw err;
+    }
+    файлы.source = path;
+    отИИ(() => { state.unsaved = true; });
+    window.__mcp.moveKinds(viewport.paintables.map((p, i) => [было.меши[сверка.order[i]], p.mesh]));
+    return {};
+  }, name);
+}
+
+/** Выражения человека, на которых он разрешил рисовать ИИ, — до закрытия программы. */
+const разрешено = new WeakSet();
 
 window.__mcp = createMcpTools({
   viewport,
   targets,
   history,
+  version: APP_VERSION,
   modelName: () => имяМодели(),
+  projectName: () => имяМодели().replace(/\.[^.]+$/, '') || 'model',
+  safeName: (имя) => safeName(имя) || 'model',
+  files: () => ({ ...файлы }),
+  unsaved: () => ({ ...несохранено }),
+  revision: () => правка,
+  busy: чемЗанято,
+  report: () => lastReport,
+  levelmaker: { active: () => levelmaker.active(), pending: () => levelmaker.pending(), model: () => levelmaker.model() },
+  openFile: открытьДляИИ,
+  closeProject: закрытьПроект,
+  saveProject: сохранитьДляИИ,
+  updateModel: обновитьМодель,
+  parseModel,
+  gameFiles: (основа) => withBusy('busy.save', () => файлыДляИгры(основа), `${основа}.glb`),
+  saved: (итог) => сообщитьОСохранении({ name: итог.name, parent: итог.parent, count: итог.count || 1, reveal: итог.id }),
   activeLayer: () => state.activeLayer,
   layers: () => (refLayers() || []).map((L, i) => ({
     index: i, name: L.auto ? t('layers.name', L.auto) : L.name, visible: L.visible !== false,
   })),
-  addLayer: (name) => { addLayer(name); return state.activeLayer; },
+  // То же с автором — для команд над слоями: своё от чужого.
+  layersInfo: () => (refLayers() || []).map((L, i) => {
+    const карта = state.variants.find((v) => v.id === L.variant);
+    return {
+      index: i, name: L.slot ? t('face.' + L.slot) : L.auto ? t('layers.name', L.auto) : L.name, visible: L.visible !== false,
+      by: L.by === 'ai' ? 'claude' : 'owner', ...(L.by && L.touched ? { touchedByOwner: true } : {}),
+      opacity: L.opacity, blend: L.blend,
+      active: i === state.activeLayer, inActiveMap: слойВВарианте(L), map: карта ? имяВарианта(карта) : null,
+      ...(L.slot ? { face: L.slot } : {}),
+    };
+  }),
+  addLayer: (name) => отИИ(() => { addLayer(name); return state.activeLayer; }),
+  setActiveLayer,
+  renameLayer: (i, name) => отИИ(() => назватьСлой(i, name)),
+  styleLayer: (i, свойства) => отИИ(() => { свойстваСлоя(i, свойства); viewport.syncTransparency(); syncLayers(); refreshUV(); }),
+  showLayer: (i, vis) => отИИ(() => показатьСлой(i, vis)),
+  removeLayer: (i) => отИИ(() => removeLayer(i)),
   fillTriangles: aiFill,
-  projectBytes: () => собратьПроект(),
-  notify: (what, n) => setStatusHint(t('mcp.filled', n)),
+  draw: aiDraw,
+  projectionFor,
+  texelSize: метровВТекселе,
+  textCanvas: (text, семья, краска) => {
+    const f = семья === undefined ? FONTS[0] : FONTS.find((x) => x.name.toLowerCase() === String(семья).toLowerCase());
+    if (!f) throw new Error(`No font "${семья}". Fonts: ${FONTS.map((x) => x.name).join(', ')}.`);
+    return { canvas: textCanvas(text, 192, f.name, краска), px: 192 };
+  },
+  selection: выделениеДляИИ,
+  trisMask: (mesh, set) => trisMask(mesh.userData.paintCache, targets.get(mesh).size, set),
+  select: (fresh, mode) => отИИ(() => applySelection(fresh, mode)),
+  selectAll: () => отИИ(selectAll),
+  selectInvert: () => отИИ(invertSelection),
+  selectClear: () => отИИ(clearSelection),
+  undo: () => отИИ(() => history.undo()),
+  redo: () => отИИ(() => history.redo()),
+  references: { list: () => референсы.list(), get: (i) => референсы.get(i) },
+  addReferences: async (картинки) => {
+    const итог = await референсы.add(картинки.map((f) => ({ name: f.name, bytes: new Uint8Array(f.bytes) })), 'ai');
+    if (итог.added.length) отИИ(() => { state.unsaved = true; });
+    return итог;
+  },
+  face: () => {
+    const f = state.face;
+    if (!f) return null;
+    const drawn = Object.fromEntries(SLOTS.map((slot) => [slot, нарисованные(slot)]));
+    return {
+      mesh: f.mesh, tris: f.tris, materialName: f.materialName, mouth: f.mouth, by: f.by === 'ai' ? 'claude' : 'owner',
+      shown: { ...(state.talk?.было || f.shown) }, drawn,
+      list: f.list.map(({ slot, id, by, touched }) => ({ part: slot, name: id, drawn: drawn[slot].includes(id), by: by === 'ai' ? 'claude' : 'owner', ...(by && touched ? { touchedByOwner: true } : {}) })),
+    };
+  },
+  faceMaterials: () => [...new Set(материалыМодели().map((м) => м.name))],
+  faceMaterial: (имя) => материалыМодели().find((x) => x.name.toLowerCase() === String(имя).toLowerCase()) || null,
+  setFace: (mesh, tris, материал) => отИИ(() => задатьЛицо(mesh, tris, материал ? 'material' : 'select', материал)),
+  faceMouth: (on) => отИИ(() => включитьРот(on)),
+  removeFace: () => отИИ(() => { убратьЛицо(true); панелиЛица(); }),
+  expressionId: (имя) => idВыражения(имя),
+  expressionTitle: (slot, id) => `${t('face.' + slot)} · ${имяВыражения(id)}`,
+  editExpression: (slot, id, из = null) => отИИ(() => {
+    добавитьВыражение(slot, id);
+    // Сюда доходят, только когда рисовать можно: своё, пустое или с «да» человека.
+    разрешено.add(state.face.list.find((x) => x.slot === slot && x.id === id));
+    if (из == null) return;
+    // Копия — шаг истории, как картинка: отмена оставляет строку пустой.
+    const c = state.face.exprs[slot].get(из);
+    положитьВырезку(slot, c);
+    шагЛица('act.aiExprCopy', slot, id, null, c);
+    history.entries[history.index].by = 'ai';
+    state.painted = state.unsaved = true;
+    viewport.syncTransparency(); syncFace(); drawUVRow(state.face.mesh); refreshUV();
+  }),
+  deleteExpression: (slot, id) => отИИ(() => удалитьВыражение(slot, id, { тихо: true })),
+  /** Готов ли слой лица к покраске; нет — ошибка с тем, что сделать. */
+  faceReady: (slot) => {
+    остановитьРазговор();
+    const id = state.face?.shown[slot];
+    if (id == null) throw new Error(`The layer is the "${slot}" part of the face, but none of its expressions is shown. Call edit_expression {part:"${slot}", name} first, or choose an ordinary layer with set_active_layer.`);
+    if (slot === 'mouth' && !state.face.mouth) throw new Error('The mouth is turned off for this face. Turn it on with set_face {mouth:true}.');
+    const с = state.face.list.find((x) => x.slot === slot && x.id === id);
+    if (!с) return;
+    if (!нарисованные(slot).includes(id)) { с.by = 'ai'; delete с.touched; return; }   // пусто: рисует ИИ — его и будет
+    if ((с.by !== 'ai' || с.touched) && !разрешено.has(с)) {
+      throw new Error(`The shown expression ${slot} "${id}" was drawn by the owner. Nothing was painted. Ask the owner, then call edit_expression with replace_owner:true, or start a new expression.`);
+    }
+  },
+  /** Показать выражения по очереди и вернуть лицо как было. `дело` — без ожиданий. */
+  withExpressions: (дело) => {
+    остановитьРазговор();
+    const было = снимокЛица();
+    const рот = было.mouth ?? нарисованные('mouth')[0] ?? null, глаза = было.eyes ?? нарисованные('eyes')[0] ?? null;
+    try {
+      return дело((slot, id) => {
+        const надо = slot === 'full' ? { full: id, eyes: null, mouth: null } : { full: null, eyes: глаза, mouth: рот, [slot]: id };
+        for (const s of SLOTS) показатьВыражение(s, надо[s], { тихо: true });
+      });
+    } finally { вернутьЛицо(было); }
+  },
+  // Свет и эффекты вида: показ, не работа — несохранённым не считаются.
+  look: () => {
+    const эффект = Object.keys(EFFECTS).find((x) => EFFECTS[x].obj().enabled);
+    const { enabled, ...настройки } = эффект ? effectSettings(эффект) : {};
+    return { light: { ...state.light, unlit: state.unlit }, effect: эффект ? { effect: эффект, ...настройки } : { effect: 'none' } };
+  },
+  setLight: (patch, unlit) => {
+    if (Object.keys(patch).length) setLight(patch);
+    if (typeof unlit === 'boolean') { setUnlit(unlit); syncLightUI(); }
+  },
+  setEffect: (эффект, настройки) => {
+    if (эффект === 'none') { for (const x of Object.keys(EFFECTS)) if (EFFECTS[x].obj().enabled) setEffect(x, { enabled: false }); }
+    else setEffect(эффект, { ...настройки, enabled: true });
+  },
+  zones: () => state.zones,
+  takenNames: занятыеИмена,
+  setZone: (имя, mesh, tris, прежняя) => отИИ(() => {
+    const z = прежняя || { eye: false, by: 'ai' };
+    Object.assign(z, { name: имя, mesh, tris });
+    const ушли = отнятьУЗон(mesh, tris, z);
+    if (!прежняя) state.zones.push(z);
+    state.unsaved = true;
+    syncZones(); syncZoneHighlight();
+    return ушли;
+  }),
+  removeZone: (z) => отИИ(() => {
+    const выбрана = state.zones[state.zoneCurrent];
+    state.zones = state.zones.filter((x) => x !== z);
+    if (typeof state.zoneCurrent === 'number') state.zoneCurrent = выбрана === z ? null : state.zones.indexOf(выбрана);
+    state.unsaved = true;
+    syncZones(); syncZoneHighlight();
+  }),
+  // Строка «Claude: …» — дольше обычной подсказки: человек смотрит на модель.
+  say: (ключ, ...значения) => setStatusHint(t('mcp.say', t(ключ, ...значения)), 6000),
 });
 
 /* ── Эффекты вида ──────────────────────────────────────────────── */
@@ -3729,15 +4131,16 @@ function rebuildOverlappingUV() {
  * @param {string} [key] чем модель помечена для запомненного положения:
  *        файл — именем и размером, демо — 'dragon'; при пересборке текстур
  *        (та же модель) остаётся прежним
+ * @param {number} [размерПроекта] размер карт из проекта
  */
-function afterModelLoaded(report, key) {
+function afterModelLoaded(report, key, размерПроекта = 0) {
   modelKey = key ?? (typeof report.name === 'function' ? 'dragon' : modelKey);
   cancelDecal();       // углы стояли над прежней моделью
   // Положение, в которое эту модель уже ставили, — сразу, до кадрирования.
   const поза = loadPoses()[modelKey];
   if (поза) { viewport.setPose(поза); viewport.frameModel(false); }
   syncPoseUI();
-  const собрано = buildTargets(viewport.paintables, report.name);
+  const собрано = buildTargets(viewport.paintables, report.name, размерПроекта);
   report.downgraded = собрано.downgraded ? собрано.size : null;
   report.upgraded = собрано.upgraded ? собрано.size : null;
   report.baked = bakeSourceColors(viewport.paintables);
@@ -3745,7 +4148,12 @@ function afterModelLoaded(report, key) {
   report.bakedVariants = bakeSourceVariants(viewport.paintables, viewport.model?.userData.variants);
   modelName = report.name;
   lastReport = report;
+  state.texSize = собрано.size;
+  перерисоватьПанели();
+}
 
+/** Всё, что показывает модель, кроме неё самой, — заново: открыли, закрыли. */
+function перерисоватьПанели() {
   renderUVList();
   syncFace();
   syncZones();
@@ -3760,8 +4168,6 @@ function afterModelLoaded(report, key) {
   syncStatusCounts();
   syncModelNotes();
   syncModelInfo();
-
-  state.texSize = собрано.size;
 }
 
 /**
@@ -3844,11 +4250,11 @@ function syncPerf() {
 
 let hintTimer = null;
 const HINT = () => t('status.hint');
-function setStatusHint(text) {
+function setStatusHint(text, мс = 2500) {
   const hint = document.querySelector('#statusbar .hint');
   clearTimeout(hintTimer);
   hint.textContent = text;
-  hintTimer = setTimeout(() => { hint.textContent = HINT(); }, 2500);
+  hintTimer = setTimeout(() => { hint.textContent = HINT(); }, мс);
 }
 
 $('file-input').multiple = true;
@@ -3880,15 +4286,29 @@ async function rememberThumb(name, size) {
   } catch { /* превью — удобство, не обязанность */ }
 }
 
+/**
+ * Файлы открытой работы на диске: проект и исходная модель — если программа
+ * знает их пути (в браузере и из «Недавних» — нет). Показывает `get_state`.
+ */
+const файлы = { project: null, source: null, demo: false, opened: false };
+/** Чем кончилась последняя неудача открытия — словами, для ИИ. */
+let ошибкаОткрытия = '';
+/** Путь выбранного файла: знает только оболочка. */
+function путьФайла(file) {
+  try { return window.painterHost?.model?.pathOf?.(file) || null; } catch { return null; }
+}
+
 /** Открыть модель из уже прочитанного буфера — так возвращаются недавние.
     Соседние файлы (.mtl, текстуры) хранятся вместе с моделью и приходят сюда же. */
-async function openBuffer(buffer, name, sidecars = null) {
-  if (isProject(name)) return openProject(buffer.slice(0), name);
+async function openBuffer(buffer, name, sidecars = null, путь = null) {
+  if (isProject(name)) return openProject(buffer.slice(0), name, путь);
+  ошибкаОткрытия = '';
   setStatusHint(t('load.loading', name));
   return withBusy('busy.open', async () => {
     try {
       const report = await viewport.loadFile(buffer.slice(0), name, sidecars && sidecars.size ? sidecars : null);
-      if (!report.meshes && !report.noUV?.length) { setStatusHint(t('load.noMesh')); return false; }
+      if (!report.meshes && !report.noUV?.length) { ошибкаОткрытия = t('load.noMesh'); setStatusHint(ошибкаОткрытия); return false; }
+      файлы.source = путь;
       // Разбор позади, дальше считаются цели покраски — про это и пишем.
       busyNote('busy.prepare');
       afterModelLoaded(report, recentId(name, buffer.byteLength));
@@ -3896,6 +4316,7 @@ async function openBuffer(buffer, name, sidecars = null) {
       rememberThumb(name, buffer.byteLength);
       return true;
     } catch (err) {
+      ошибкаОткрытия = err.message;
       setStatusHint(t('load.failed', name, err.message));
       console.error(err);
       return false;
@@ -3944,7 +4365,7 @@ async function openFile(что) {
   const набор = что instanceof File ? [что] : [...что];
   // Проект открывается сам по себе: модель и слои у него внутри.
   const проект = набор.find((f) => isProject(f.name));
-  if (проект) return openProject(await проект.arrayBuffer(), проект.name);
+  if (проект) return openProject(await проект.arrayBuffer(), проект.name, путьФайла(проект));
   const file = набор.find((f) => isSupported(f.name) && !isSidecar(f.name));
   if (!file) {
     const первый = набор[0];
@@ -3976,6 +4397,7 @@ async function openFile(что) {
         setStatusHint(t('load.noMesh'));
         return false;
       }
+      файлы.source = путьФайла(file);
       busyNote('busy.prepare');
       afterModelLoaded(report, recentId(file.name, buf.byteLength));
       модельОткрыта();
@@ -4010,10 +4432,12 @@ function setTexSize(next) {
   const tris = $('stat-tris').textContent;
   // Зоны — по номерам граней, размер карт их не касается: переживают пересборку.
   const зоны = state.zones;
+  const было = { ...несохранено };
   withBusy('busy.texSize', () => {
     afterModelLoaded({ name: modelName, meshes: viewport.paintables.length, tris: 0, noUV: [] });
     $('stat-tris').textContent = tris;
     state.zones = зоны;
+    Object.assign(несохранено, было);       // зоны и положение могли быть ещё не сохранены
     syncZones(); syncZoneHighlight();
   }, next);
 }
@@ -4231,6 +4655,11 @@ let projectHandle = null;
     @param {object} [доп] свои поля описания (задание LevelMaker — подпись модели) */
 async function собратьПроект(доп = null) {
   const modelGLB = await viewport.inFileSpace(() => exportGeometryGLB(viewport.model));
+  return packProject({ modelGLB, ...описаниеРаботы(доп) });
+}
+
+/** Всё, кроме геометрии: слои, лицо, зоны, референсы, настройки. */
+function описаниеРаботы(доп = null) {
   const meshes = viewport.paintables.map(({ mesh, cache }) => {
     const tg = targets.get(mesh);
     return { name: mesh.name, triCount: cache.triCount, size: tg.size, activeIndex: tg.activeIndex, layers: tg.layers };
@@ -4273,7 +4702,7 @@ async function собратьПроект(доп = null) {
     }
     meta.face = {
       mesh: viewport.paintables.findIndex((p) => p.mesh === f.mesh),
-      source: f.source, materialName: f.materialName, rect: f.rect, mouth: f.mouth,
+      source: f.source, materialName: f.materialName, rect: f.rect, mouth: f.mouth, by: f.by,
       shown: f.shown, tris: 'face/tris.bin', expressions: выражения,
       list: f.list, current: f.current,
       overlays: наложенияВПроект(f, files),
@@ -4284,10 +4713,11 @@ async function собратьПроект(доп = null) {
   if (state.zones.length) {
     meta.zones = state.zones.map((z, k) => {
       files[`zones/${k}/tris.bin`] = z.tris;
-      return { name: z.name, mesh: viewport.paintables.findIndex((p) => p.mesh === z.mesh), tris: `zones/${k}/tris.bin` };
+      return { name: z.name, mesh: viewport.paintables.findIndex((p) => p.mesh === z.mesh), tris: `zones/${k}/tris.bin`, by: z.by || undefined };
     });
   }
-  return packProject({ modelGLB, meta, meshes, app: APP_VERSION, files });
+  if (референсы.list().length) meta.references = референсы.toProject(files);
+  return { meta, meshes, app: APP_VERSION, files };
 }
 
 /**
@@ -4306,7 +4736,7 @@ function зоныИзПроекта(список, file) {
     const tris = new Uint8Array(байты);
     if (state.face?.mesh === пара.mesh) subtractTris(tris, state.face.tris);
     if (!countTris(tris)) { пропущены.push(м.name); continue; }
-    state.zones.push({ name: м.name, mesh: пара.mesh, tris, eye: false });
+    state.zones.push({ name: м.name, mesh: пара.mesh, tris, eye: false, by: м.by || null });
   }
   if (пропущены.length) {
     console.warn('зоны не легли на модель проекта:', пропущены);
@@ -4314,6 +4744,16 @@ function зоныИзПроекта(список, file) {
     // встанет после него.
     setTimeout(() => setStatusHint(t('zones.notApplied', пропущены.join(', '))), 0);
   }
+}
+
+/**
+ * Проект для записи и отметка «сохранено». Правки, пришедшие, пока файл
+ * собирался и писался, в него не попали — тогда работа остаётся несохранённой.
+ */
+async function собратьДляЗаписи() {
+  const было = правка;
+  const байты = await собратьПроект();
+  return { байты, сохранено: () => { if (правка === было) state.unsaved = false; } };
 }
 
 /**
@@ -4331,10 +4771,11 @@ async function saveProject(какНовый = false) {
   }
   return withBusy('busy.project', async () => {
     try {
-      const blob = new Blob([await собратьПроект()], { type: 'application/octet-stream' });
+      const { байты, сохранено } = await собратьДляЗаписи();
+      const blob = new Blob([байты], { type: 'application/octet-stream' });
       const итог = await writeFile(место, blob, имя);
-      if (!итог.download) projectHandle = место;
-      state.unsaved = false;
+      if (!итог.download) { projectHandle = место; файлы.project = итог.path || null; }
+      сохранено();
       setStatusHint(t('project.saved', итог.name, UI.formatBytes(blob.size)));
       сообщитьОСохранении(итог);
       return 1;
@@ -4349,7 +4790,8 @@ async function saveProject(какНовый = false) {
  * Открыть проект: модель, слои, свойства слоёв, положение, ракурс, материал
  * и кисть — всё как при сохранении.
  */
-async function openProject(buffer, fileName) {
+async function openProject(buffer, fileName, путь = null) {
+  ошибкаОткрытия = '';
   setStatusHint(t('load.loading', fileName));
   return withBusy('busy.open', async () => {
     try {
@@ -4358,83 +4800,10 @@ async function openProject(buffer, fileName) {
       const glb = modelGLB.buffer.slice(modelGLB.byteOffset, modelGLB.byteOffset + modelGLB.byteLength);
       const report = await viewport.loadFile(glb, 'model.glb');
       report.name = meta.name || fileName;
-      // Размер карт — как при сохранении: слои лежат в нём байт в байт.
-      if (meta.texSize) state.texSize = meta.texSize;
-      afterModelLoaded(report, recentId(fileName, buffer.byteLength));
-
-      // Слои — по мешам в порядке обхода. Геометрия своя, из проекта, поэтому
-      // порядок и число треугольников обязаны совпасть; не совпали — значит,
-      // файл повреждён, и класть краску наугад нельзя.
-      const пары = viewport.paintables;
-      if (пары.length !== meta.meshes.length) throw new Error(t('project.mismatch'));
-      пары.forEach(({ mesh, cache }, i) => {
-        const м = meta.meshes[i];
-        const tg = targets.get(mesh);
-        if (!tg || tg.size !== м.size || cache.triCount !== м.triCount) throw new Error(t('project.mismatch'));
-        tg.layers = м.layers.map((L) => {
-          const слой = new Layer(tg.size, L.name, L.auto);
-          слой.visible = L.visible; слой.opacity = L.opacity; слой.blend = L.blend;
-          слой.variant = L.variant ?? null;
-          слой.slot = L.slot ?? null;
-          if (L.slot) слой.expr = L.expr;
-          for (const [ключ, путь] of Object.entries(L.files)) {
-            const байты = file(путь);
-            if (!байты) continue;
-            if (ключ === 'mask') слой.ensureMask(tg.size);
-            слой[ключ].set(байты);
-          }
-          return слой;
-        });
-        tg.activeIndex = Math.min(м.activeIndex ?? 0, tg.layers.length - 1);
-        tg.variant = meta.activeVariant ?? null;
-        tg.compositeRect(null);
-      });
-      state.activeLayer = Math.min(meta.activeLayer ?? 0, (пары.length ? targets.get(пары[0].mesh).layers.length : 1) - 1);
-      // Развёртки. Старый проект: развёрток нет — одна; общие слои (из 0.8.6)
-      // кладутся копией в каждую развёртку — так каждая выглядит как была.
-      state.variants = Array.isArray(meta.variants) && meta.variants.length ? meta.variants : [{ id: 1, name: null, auto: 1 }];
-      state.activeVariant = state.variants.some((v) => v.id === meta.activeVariant) ? meta.activeVariant : state.variants[0].id;
-      state.nextVariant = state.variants.reduce((n, v) => Math.max(n, v.id + 1), 1);
-      state.mapsOpen = new Set([state.activeVariant]);
-      state.mapThumbs = new Map();
-      пары.forEach(({ mesh }) => {
-        const tg = targets.get(mesh);
-        tg.layers = tg.layers.flatMap((L) => {
-          if (L.slot || L.variant != null) return [L];
-          return state.variants.map((v, k) => {
-            const копия = k === 0 ? L : Object.assign(new Layer(tg.size, L.name, L.auto), {
-              visible: L.visible, opacity: L.opacity, blend: L.blend,
-              rgba: L.rgba.slice(), rough: L.rough.slice(), metal: L.metal.slice(), opac: L.opac.slice(),
-              mask: L.mask ? L.mask.slice() : null,
-            });
-            копия.variant = v.id;
-            return копия;
-          });
-        });
-        tg.variant = state.activeVariant;
-        tg.compositeRect(null);
-      });
-      if (пары.length) state.activeLayer = Math.min(state.activeLayer, targets.get(пары[0].mesh).layers.length - 1);
-      поправитьАктивныйСлой();
-      if (meta.face) лицоИзПроекта(meta.face, file);
-      if (meta.zones) зоныИзПроекта(meta.zones, file);
-
-      if (meta.pose) { viewport.setPose(meta.pose); savePose(meta.pose); }
-      viewport.setViewState(meta.view);
-      if (meta.display) setUnlit(meta.display === 'flat');
-      if (meta.material) {
-        const { name, ...остальное } = meta.material;
-        setMaterial({ ...остальное, name: name || (() => t('mat.paint')) });
-      }
-      if (meta.brush) state.brush = { ...state.brush, ...meta.brush };
-      if (meta.sizePct) state.sizePct = meta.sizePct;
-      if (typeof meta.frontOnly === 'boolean') { state.frontOnly = meta.frontOnly; $('brush-frontface').checked = meta.frontOnly; }
-
-      viewport.syncTransparency();
-      syncBrushLabels(); syncLayers(); syncFace(); syncZones(); syncZoneHighlight(); syncPoseUI(); syncViewUI();
-      drawUVRows(); refreshUV();
-      history.clear(); renderHistory(); syncHistoryButtons();
-      state.painted = state.unsaved = false;
+      afterModelLoaded(report, recentId(fileName, buffer.byteLength), meta.texSize || meta.meshes[0]?.size);
+      наложитьРаботу(meta, file);
+      файлы.project = путь;
+      файлы.opened = true;
       projectHandle = null;
       welcome.hide();
       setStatusHint(t('project.opened', fileName));
@@ -4442,11 +4811,95 @@ async function openProject(buffer, fileName) {
       rememberThumb(fileName, buffer.byteLength);
       return true;
     } catch (err) {
+      ошибкаОткрытия = err.message;
       setStatusHint(t('load.failed', fileName, err.message));
       console.error(err);
       return false;
     }
   }, fileName);
+}
+
+/**
+ * Положить работу из проекта на открытую модель: слои, развёртки, лицо, зоны,
+ * референсы, положение, ракурс, материал и кисть. Модель уже стоит — своя, из
+ * проекта, или её новая версия с той же геометрией (`обновитьМодель`).
+ */
+function наложитьРаботу(meta, file) {
+  // Слои — по мешам в порядке обхода. Геометрия своя, из проекта, поэтому
+  // порядок и число треугольников обязаны совпасть; не совпали — значит,
+  // файл повреждён, и класть краску наугад нельзя.
+  const пары = viewport.paintables;
+  if (пары.length !== meta.meshes.length) throw new Error(t('project.mismatch'));
+  пары.forEach(({ mesh, cache }, i) => {
+    const м = meta.meshes[i];
+    const tg = targets.get(mesh);
+    if (!tg || tg.size !== м.size || cache.triCount !== м.triCount) throw new Error(t('project.mismatch'));
+    tg.layers = м.layers.map((L) => {
+      const слой = new Layer(tg.size, L.name, L.auto);
+      слой.visible = L.visible; слой.opacity = L.opacity; слой.blend = L.blend;
+      слой.variant = L.variant ?? null;
+      слой.slot = L.slot ?? null;
+      слой.by = L.by || null; слой.touched = !!L.touched;
+      if (L.slot) слой.expr = L.expr;
+      for (const [ключ, путь] of Object.entries(L.files)) {
+        const байты = file(путь);
+        if (!байты) continue;
+        if (ключ === 'mask') слой.ensureMask(tg.size);
+        слой[ключ].set(байты);
+      }
+      return слой;
+    });
+    tg.activeIndex = Math.min(м.activeIndex ?? 0, tg.layers.length - 1);
+    tg.variant = meta.activeVariant ?? null;
+    tg.compositeRect(null);
+  });
+  state.activeLayer = Math.min(meta.activeLayer ?? 0, (пары.length ? targets.get(пары[0].mesh).layers.length : 1) - 1);
+  // Развёртки. Старый проект: развёрток нет — одна; общие слои (из 0.8.6)
+  // кладутся копией в каждую развёртку — так каждая выглядит как была.
+  state.variants = Array.isArray(meta.variants) && meta.variants.length ? meta.variants : [{ id: 1, name: null, auto: 1 }];
+  state.activeVariant = state.variants.some((v) => v.id === meta.activeVariant) ? meta.activeVariant : state.variants[0].id;
+  state.nextVariant = state.variants.reduce((n, v) => Math.max(n, v.id + 1), 1);
+  state.mapsOpen = new Set([state.activeVariant]);
+  state.mapThumbs = new Map();
+  пары.forEach(({ mesh }) => {
+    const tg = targets.get(mesh);
+    tg.layers = tg.layers.flatMap((L) => {
+      if (L.slot || L.variant != null) return [L];
+      return state.variants.map((v, k) => {
+        const копия = k === 0 ? L : Object.assign(new Layer(tg.size, L.name, L.auto), {
+          visible: L.visible, opacity: L.opacity, blend: L.blend, by: L.by, touched: L.touched,
+          rgba: L.rgba.slice(), rough: L.rough.slice(), metal: L.metal.slice(), opac: L.opac.slice(),
+          mask: L.mask ? L.mask.slice() : null,
+        });
+        копия.variant = v.id;
+        return копия;
+      });
+    });
+    tg.variant = state.activeVariant;
+    tg.compositeRect(null);
+  });
+  if (пары.length) state.activeLayer = Math.min(state.activeLayer, targets.get(пары[0].mesh).layers.length - 1);
+  поправитьАктивныйСлой();
+  if (meta.face) лицоИзПроекта(meta.face, file);
+  if (meta.zones) зоныИзПроекта(meta.zones, file);
+
+  if (meta.pose) { viewport.setPose(meta.pose); savePose(meta.pose); }
+  viewport.setViewState(meta.view);
+  if (meta.display) setUnlit(meta.display === 'flat');
+  if (meta.material) {
+    const { name, ...остальное } = meta.material;
+    setMaterial({ ...остальное, name: name || (() => t('mat.paint')) });
+  }
+  if (meta.brush) state.brush = { ...state.brush, ...meta.brush };
+  if (meta.sizePct) state.sizePct = meta.sizePct;
+  if (typeof meta.frontOnly === 'boolean') { state.frontOnly = meta.frontOnly; $('brush-frontface').checked = meta.frontOnly; }
+
+  viewport.syncTransparency();
+  syncBrushLabels(); syncLayers(); syncFace(); syncZones(); syncZoneHighlight(); syncPoseUI(); syncViewUI();
+  drawUVRows(); refreshUV();
+  референсы.fromProject(meta.references, file);
+  history.clear(); renderHistory(); syncHistoryButtons();
+  state.painted = state.unsaved = false;
 }
 
 /**
@@ -4560,7 +5013,7 @@ function лицоИзПроекта(м, file) {
     shown: { full: м.shown?.full ?? null, eyes: м.shown?.eyes ?? null, mouth: м.shown?.mouth ?? null }, exprs,
     // Проект 0.9.0 списка не знал — строки по нарисованному.
     list: Array.isArray(м.list) ? м.list : SLOTS.flatMap((slot) => [...exprs[slot].keys()].map((id) => ({ slot, id }))),
-    current: м.current || null,
+    current: м.current || null, by: м.by || null,
     overlays: наложенияИзПроекта(м.overlays, file, w, h),
   };
   // В проекте 0.9.0 не было слоя «Всё лицо» — дописываем недостающие.
@@ -4739,6 +5192,19 @@ const levelmaker = createLevelMaker({
     };
   },
 });
+
+// Модель заменили или закрыли — прежние файлы и референсы к новой не относятся.
+// 🔴 `projectHandle` раньше переживал открытие другой модели, и ⌘S молча
+// записывал её поверх чужого проекта.
+{
+  const заданиеЗакрыто = viewport.onModelReplaced;
+  viewport.onModelReplaced = () => {
+    projectHandle = null;
+    Object.assign(файлы, { project: null, source: null, demo: false, opened: false });
+    референсы.clear();
+    заданиеЗакрыто?.();
+  };
+}
 
 /* ── Меню программы ────────────────────────────────────────────── */
 
@@ -4939,7 +5405,7 @@ setGrid(true);
 applyShading();
 // Ждём дракона до всего остального: файл из Finder или задание LevelMaker,
 // пришедшие следом, должны лечь поверх демо, а не под него.
-try { afterModelLoaded(await viewport.loadDemo()); } catch (e) { bootErrors.push(String(e?.stack || e)); }
+try { await открытьДемо(); } catch (e) { bootErrors.push(String(e?.stack || e)); }
 setPivot(loadPrefs().pivot || 'local');
 syncViewUI();
 
@@ -4971,14 +5437,15 @@ window.__paint = { viewport, uvEditor, viewCube, menuBar, brushModal, materialMo
     const tg = targets.get(mesh);
     applySelection(new Map([[tg, faceMaskOf(mesh.userData.paintCache, tg.size, tris).mask]]), 'new');
   },
-  addVariant, включитьВариант, levelmaker, toastState };
+  addVariant, включитьВариант, levelmaker, toastState, saveProject, references: референсы, busyState,
+  unsaved: () => ({ ...несохранено }) };
 
 // Оболочка: файлы, которыми открыли программу (задание LevelMaker — в
 // levelmaker.js, модель или проект — как перетаскиванием). Страница готова —
 // можно присылать.
 if (window.painterHost?.host) {
-  window.painterHost.host.onOpenFile(({ name, bytes }) => {
-    openBuffer(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), name);
+  window.painterHost.host.onOpenFile(({ name, bytes, path }) => {
+    openBuffer(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), name, null, path);
   });
   window.painterHost.host.ready();
 }

@@ -77,8 +77,12 @@
  */
 
 import * as THREE from 'three';
+import { projectTools, createProjectTools, FILE_TOOLS, REPLACES } from './mcp-project.js';
 import { floodFaces } from './mesh-cache.js';
 import { Stroke } from './painter.js';
+import { lookTools, createLookTools } from './mcp-look.js';
+import { loadTextureFile } from './modals.js';
+import { drawTools, createDrawTools, materialOf, MATERIAL_PROPS } from './mcp-draw.js';
 
 /** Излом, на котором кончается «область»: круче — это уже другая часть. */
 const REGION_ANGLE = 30;
@@ -93,7 +97,7 @@ const FACING = [
 
 const VIEWS = ['current', 'front', 'back', 'left', 'right', 'top', 'bottom', 'three-quarter'];
 
-export const TOOLS = [
+const PAINT_TOOLS = [
   {
     name: 'describe_model',
     description:
@@ -361,7 +365,7 @@ export const TOOLS = [
   },
   {
     name: 'undo',
-    description: 'Undo your own last fills (AI steps only — the user\'s own work is never undone). Use it instead of painting over a mistake.',
+    description: 'Undo your own last painting steps (AI steps only — the user\'s own work is never undone). Use it instead of painting over a mistake.',
     inputSchema: {
       type: 'object',
       properties: { steps: { type: 'integer', minimum: 1, maximum: 20, description: 'Default 1.' } },
@@ -379,15 +383,41 @@ export const TOOLS = [
   },
   {
     name: 'save_project',
-    description: 'Save the whole session (model, all layers, settings) as a native .3dpaint project file at an absolute path on the user\'s computer.',
+    description: 'Save the whole session (model, all layers, zones, face, references, settings) as a native .3dpaint project file at an absolute path on the user\'s computer. Without a path it saves to the project\'s own file. The project then belongs to that file: Save in the window writes there too.',
     inputSchema: {
       type: 'object',
-      properties: { path: { type: 'string', description: 'Absolute path ending in .3dpaint.' } },
-      required: ['path'],
+      properties: {
+        path: { type: 'string', description: 'Absolute path ending in .3dpaint, inside the allowed folders. Omit to save to the current file.' },
+        overwrite: { type: 'boolean', description: 'Allow replacing an existing file at this path. Default false: the call is refused.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'redo',
+    description: 'Bring back your own painting steps that you have just undone with undo.',
+    inputSchema: {
+      type: 'object',
+      properties: { steps: { type: 'integer', minimum: 1, maximum: 20, description: 'Default 1.' } },
       additionalProperties: false,
     },
   },
 ];
+
+/** Всё, что видит ИИ: сперва состояние и файлы, потом покраска. */
+const параметры = (имя) => PAINT_TOOLS.find((x) => x.name === имя).inputSchema.properties;
+const РУКОЙ = drawTools(параметры('fill_at'), параметры('fill').target);
+// Материал из библиотеки и узор — у заливок те же, что у кисти.
+Object.assign(параметры('fill'), MATERIAL_PROPS);
+Object.assign(параметры('fill_at'), MATERIAL_PROPS);
+export const TOOLS = [...projectTools(параметры('fill').target), ...PAINT_TOOLS, ...РУКОЙ, ...lookTools(параметры('fill').target)];
+
+/** Что меняет работу: посреди мазка человека нельзя — у мазка своя память «до». */
+const MUTATES = new Set(['fill', 'fill_at', 'undo', 'redo', 'new_layer', 'set_active_layer', 'rename_layer',
+  'set_layer_visibility', 'delete_layer', 'set_zone', 'remove_zone', 'save_project', 'export_for_game', 'update_model', 'add_reference',
+  'paint_stroke', 'erase', 'draw_shape', 'draw_text', 'place_image', 'select_area',
+  'set_layer', 'set_face', 'remove_face', 'edit_expression', 'delete_expression', 'get_face']);
+const LOOKS = new Set(['describe_model', 'render_view', 'find_patches', 'render_uv', 'pick_material', 'list_materials']);
 
 /* ── Разбор модели на части ────────────────────────────────────── */
 
@@ -570,10 +600,11 @@ export function createMcpTools(api) {
   /**
    * Чем ИИ закрасил каждый треугольник в этом сеансе: 1 — широко (высота,
    * рамка, сторона, весь меш), 2 — прицельно (деталь, область, пятно,
-   * точка на снимке). 0 — не трогал. Стек шагов — чтобы undo вернул и память.
+   * точка на снимке). 0 — не трогал. Память шага держится за запись журнала:
+   * undo и redo возвращают и её, а шаг, отменённый человеком, ничего не сбивает.
    */
   const kinds = new WeakMap();          // меш → Uint8Array
-  const kindSteps = [];                 // [{ mesh, tris, prev: Uint8Array }]
+  const kindSteps = new WeakMap();      // запись журнала → [{ mesh, tris, prev: Uint8Array, kind }]
   const kindOf = (mesh) => {
     if (!kinds.has(mesh)) kinds.set(mesh, new Uint8Array(mesh.userData.paintCache.triCount));
     return kinds.get(mesh);
@@ -582,7 +613,7 @@ export function createMcpTools(api) {
 
   function requireModel() {
     if (!viewport.model || !viewport.paintables.length) {
-      throw new Error('No model is open in 3DPainter. Ask the user to open one (or the demo dragon).');
+      throw new Error('No model is open in 3DPainter. Start with new_project {model} or open_project {path}, or ask the user to open one.');
     }
   }
 
@@ -769,30 +800,59 @@ export function createMcpTools(api) {
   }
 
   /** Проверить цвет и слой и залить наборы треугольников. */
-  function paint(hits, { color, roughness = 0.9, metalness = 0, opacity = 1, layer }, kind = 1) {
-    const m = /^#?([0-9a-f]{6})$/i.exec(String(color || ''));
-    if (!m) throw new Error('color must be #RRGGBB.');
-    const n = parseInt(m[1], 16);
-    const rgb = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-    const layers = api.layers();
-    if (layer !== undefined && (layer < 0 || layer >= layers.length)) {
-      throw new Error(`No layer ${layer}. Layers: ${layers.map((l) => `${l.index} "${l.name}"`).join(', ')}.`);
-    }
-    let total = 0;
-    for (const { mesh, set } of hits) {
+  /** Запомнить, чем закрашены грани, — вместе с шагом, чтобы undo вернул и это. */
+  function пометить(шаг, части, kind) {
+    if (!шаг) return;
+    kindSteps.set(шаг, части.map(({ mesh, tris }) => {
       const k = kindOf(mesh);
-      const tris = [...set];
-      kindSteps.push({ mesh, tris, prev: Uint8Array.from(tris, (t) => k[t]) });
+      const prev = Uint8Array.from(tris, (t) => k[t]);
       for (const t of tris) k[t] = kind;
-      api.fillTriangles(mesh, set, {
-        color: rgb,
-        roughness: Math.min(1, Math.max(0, roughness)),
-        metalness: Math.min(1, Math.max(0, metalness)),
-        alpha: Math.min(1, Math.max(0, opacity)),
-      }, layer);
+      return { mesh, tris, prev, kind };
+    }));
+  }
+
+  /** Есть ли слой и можно ли в нём красить: на слое лица сперва выбирают выражение. */
+  function проверитьСлой(layer) {
+    const L = api.layersInfo();
+    if (layer !== undefined && !L[layer]) throw new Error(`No layer ${layer}. Layers: ${L.map((l) => `${l.index} "${l.name}"`).join(', ')}.`);
+    const { face } = L[layer ?? api.activeLayer()] || {};
+    if (face) api.faceReady(face);
+  }
+  function неЗанято() {
+    const чем = api.busy({ правка: true });
+    if (чем) throw new Error(`Busy: ${чем}. Nothing was done. Wait and check get_state, then call again.`);
+  }
+
+  /** Краска команды: материал и узор, а своя картинка — ещё и с её пикселями. */
+  async function материал(how, ctx) {
+    if (!how.texture) return materialOf(how);
+    const m = materialOf({ ...how, color: how.color ?? '#808080', pattern: undefined });
+    const { image, repeat = 4 } = how.texture;
+    const f = await проектные.картинка(image, ctx);
+    let texture;
+    try { texture = await loadTextureFile(new File([f.bytes], f.name)); } catch { throw new Error(`Could not read the picture ${f.name}.`); }
+    // Пока картинка читалась, человек мог взяться за кисть или сменить слой.
+    неЗанято(); проверитьСлой(how.layer);
+    return { ...m, texture, pattern: { id: 'image', scale: Math.min(64, Math.max(0.05, +repeat || 4)) * 4, contrast: 1 } };
+  }
+
+  async function paint(hits, how, kind, ctx) {
+    const { layer } = how;
+    проверитьСлой(layer);
+    const material = await материал(how, ctx);
+    let total = 0, легло = false;
+    for (const { mesh, set } of hits) {
+      const шаг = api.fillTriangles(mesh, set, material, layer);
+      пометить(шаг, [{ mesh, tris: [...set] }], kind);
+      if (шаг) легло = true;
       total += set.size;
     }
-    api.notify('fill', total);
+    if (!легло) {
+      const s = api.selection();
+      if (api.layersInfo()[layer ?? api.activeLayer()]?.face) throw new Error('Nothing was painted: the active layer is a face expression, and these triangles are outside the face. Choose an ordinary layer with set_active_layer.');
+      if (s) throw new Error(`Nothing was painted: the target is outside the current selection (made by ${s.by}).`);
+    }
+    api.say('mcp.filled', total);
     return total;
   }
 
@@ -827,7 +887,7 @@ export function createMcpTools(api) {
     }
   }
 
-  async function fill({ target, dry_run = false, preview, focus, isolate, ...how }) {
+  async function fill({ target, dry_run = false, preview, focus, isolate, ...how }, ctx) {
     requireModel();
     const hits = select(target);
     if (!hits.length) throw new Error('The target matched no triangles. Check the ids with describe_model.');
@@ -838,7 +898,7 @@ export function createMcpTools(api) {
     }
     // Прицельно — когда названа сама часть; широко — когда отбор по признакам.
     const прицельно = !!(target?.pieces || target?.regions || target?.islands || target?.patches);
-    paint(hits, how, прицельно ? 2 : 1);
+    await paint(hits, how, прицельно ? 2 : 1, ctx);
     const { layer } = how;
     return {
       filled: hits.map(({ mesh, set }) => ({ mesh: mesh.name, triangles: set.size })),
@@ -1200,7 +1260,7 @@ export function createMcpTools(api) {
 
   const ray = new THREE.Raycaster();
 
-  async function fill_at({ view = 'three-quarter', width, height, points, angle = 30, box, dry_run = false, preview, focus, isolate, ...how }) {
+  async function fill_at({ view = 'three-quarter', width, height, points, angle = 30, box, dry_run = false, preview, focus, isolate, ...how }, ctx) {
     requireModel();
     const W = size(width, 768), H = size(height, 576);
     const a = Math.min(180, Math.max(0, +angle || 0));
@@ -1253,8 +1313,8 @@ export function createMcpTools(api) {
     }
     if (!dry_run) {
       if (!hits.length) throw new Error('No point hit the model. Check the pixels against the same render_view (view, width, height).');
-      if (!how.color) throw new Error('color is required unless dry_run is true.');
-      paint(hits, how, 2);
+      if (!how.color && !how.material && !how.texture) throw new Error('color, material or texture is required unless dry_run is true.');
+      await paint(hits, how, 2, ctx);
     }
     return { dry_run, points: report, filled: dry_run ? 0 : hits.reduce((n, x) => n + x.set.size, 0) };
   }
@@ -1265,43 +1325,95 @@ export function createMcpTools(api) {
     let done = 0;
     for (let k = 0; k < Math.min(20, Math.max(1, steps | 0)); k++) {
       const e = h.entries[h.index];
-      if (!e || e.label !== 'act.aiFill') break;   // чужую работу не трогаем
-      h.undo();
-      const ks = kindSteps.pop();
-      if (ks) { const k = kindOf(ks.mesh); ks.tris.forEach((t, i) => { k[t] = ks.prev[i]; }); }
+      if (!e || e.by !== 'ai') break;   // чужую работу не трогаем
+      api.undo();
+      for (const ks of kindSteps.get(e) || []) { const k = kindOf(ks.mesh); ks.tris.forEach((t, i) => { k[t] = ks.prev[i]; }); }
       done++;
     }
     if (!done) throw new Error('Nothing to undo: the last step is not yours (or there are no steps).');
+    api.say('mcp.did.undo', done);
     return { undone: done };
+  }
+
+  /** Вернуть свои же отменённые шаги. Отменил человек — это его решение. */
+  function redo({ steps = 1 } = {}) {
+    requireModel();
+    const h = api.history;
+    let done = 0;
+    for (let k = 0; k < Math.min(20, Math.max(1, steps | 0)); k++) {
+      const e = h.entries[h.index + 1];
+      if (!e || e.by !== 'ai' || e.undoneBy !== 'ai') break;
+      api.redo();
+      for (const ks of kindSteps.get(e) || []) { const m = kindOf(ks.mesh); for (const t of ks.tris) m[t] = ks.kind; }
+      done++;
+    }
+    if (!done) throw new Error('Nothing to redo: there is no step that you have undone (a step undone by the owner stays undone).');
+    api.say('mcp.did.redo', done);
+    return { redone: done };
   }
 
   function new_layer({ name } = {}) {
     requireModel();
     const index = api.addLayer(name ? String(name).slice(0, 60) : null);
+    api.say('mcp.did.layerAdd', api.layers()[index]?.name || '');
     return { layer: index, layers: api.layers() };
   }
 
-  const handlers = { describe_model, render_view, find_patches, render_uv, fill, fill_at, undo, new_layer };
+  const проектные = createProjectTools(api, { requireModel, meshesFor, select, islands: (mesh, cache) => partsOf(mesh, cache).islands.list.length });
+  const handlers = {
+    describe_model, render_view, find_patches, render_uv, fill, fill_at, undo, redo, new_layer,
+    ...проектные.команды,
+    ...createLookTools(api, { requireModel, select, render_view }),
+    ...createDrawTools(api, {
+      requireModel, meshesFor, select, withView, isolateOn, size, partsOf, render_view, render_uv, previewOf,
+      readImage: проектные.картинка, проверитьСлой, неЗанято, материал,
+      draw(части, how) {
+        const r = api.draw(части, how);
+        пометить(r.entry, r.touched, how.mode === 'erase' ? 0 : 2);
+        return r;
+      },
+    }),
+  };
+
+  let файловая = null;         // идёт команда с файлами: её имя
+  let идут = 0;                // сколько прочих команд сейчас в работе
+
+  /** Почему сейчас нельзя: словами, или null. */
+  function занято(name) {
+    if (файловая) return `${файловая} is still running`;
+    if (FILE_TOOLS.has(name) && идут) return 'another command is still running';
+    return api.busy({ замена: REPLACES.has(name), правка: MUTATES.has(name) || REPLACES.has(name) });
+  }
 
   return {
     list: () => TOOLS,
+    /** Файл открытого проекта — оболочке, чтобы проверить его путь до записи. */
+    projectPath: () => api.files().project,
+    /** Чем ИИ закрасил грани — перенести на новую версию той же модели. */
+    moveKinds(пары) {
+      for (const [старый, новый] of пары) if (kinds.has(старый)) kinds.set(новый, kinds.get(старый));
+      lastPatches = new Map();
+    },
     /**
      * Вызов инструмента. Ответ — готовое содержимое MCP: текст JSON или
      * картинка. Ошибка — тоже ответ (isError), а не исключение: ИИ должен
      * прочитать, что не так, и поправиться.
+     * @param {object} [ctx] от оболочки: билет на файлы, что можно сохранить, разрешённые папки
      */
-    async call(name, args) {
+    async call(name, args, ctx = {}) {
+      const сФайлами = FILE_TOOLS.has(name);
+      let начата = false;
       try {
-        if (name === 'save_project') {
-          requireModel();
-          const bytes = await api.projectBytes();
-          let s = '';
-          for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-          return { __file: { base64: btoa(s), path: args?.path } };
-        }
         const h = handlers[name];
         if (!h) throw new Error(`Unknown tool ${name}.`);
-        const res = await h(args || {});
+        if (name !== 'get_state') {
+          const чем = занято(name);
+          if (чем) throw new Error(`Busy: ${чем}. Nothing was done. Wait and check get_state, then call again.`);
+          начата = true;
+          if (сФайлами) файловая = name; else идут += 1;
+        }
+        const res = await h(args || {}, name === 'get_state' ? { ...ctx, running: файловая } : ctx);
+        if (LOOKS.has(name)) api.say('mcp.did.look');
         if (res && res.image) {
           return { content: [
             { type: 'image', data: res.image, mimeType: res.mimeType },
@@ -1312,6 +1424,8 @@ export function createMcpTools(api) {
         return { content: [{ type: 'text', text: JSON.stringify(res) }] };
       } catch (err) {
         return { content: [{ type: 'text', text: String(err?.message || err) }], isError: true };
+      } finally {
+        if (начата) { if (сФайлами) файловая = null; else идут -= 1; }
       }
     },
   };

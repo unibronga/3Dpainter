@@ -19,6 +19,11 @@
 
 const host = () => window.painterHost?.files || null;
 
+/** Открыто ли сейчас окно выбора места: пока человек выбирает, модель под ним не подменяют. */
+let окон = 0;
+export const pickerOpen = () => окон > 0;
+const сОкном = (выбор) => async (...а) => { окон += 1; try { return await выбор(...а); } finally { окон -= 1; } };
+
 /** Байты Blob — для передачи оболочке. */
 const байты = async (blob) => new Uint8Array(await blob.arrayBuffer());
 
@@ -43,7 +48,7 @@ export function canSaveToFolder() {
  *
  * @returns {Promise<FileSystemDirectoryHandle|{id: number}|null>} null — отказались
  */
-export async function pickFolder() {
+export const pickFolder = сОкном(async () => {
   if (host()) return host().pickFolder();
   try {
     return await window.showDirectoryPicker({ id: '3dpainter-save', mode: 'readwrite', startIn: 'documents' });
@@ -51,7 +56,7 @@ export async function pickFolder() {
     if (err && err.name === 'AbortError') return null;   // закрыли окно — не ошибка
     throw err;
   }
-}
+});
 
 /**
  * Разложить файлы в новую папку внутри выбранной.
@@ -88,7 +93,7 @@ export async function writeToFolder(место, имяПапки, файлы) {
  * @returns {Promise<object|null|undefined>} место; null — отказались;
  *          undefined — спросить нечем, файл уйдёт скачиванием
  */
-export async function pickFile(имя, тип = '') {
+export const pickFile = сОкном(async (имя, тип = '') => {
   if (host()) return host().pickFile(имя, тип);
   if (typeof window.showSaveFilePicker !== 'function') return undefined;
   const ext = (имя.match(/\.([^.]+)$/) || [])[1];
@@ -102,7 +107,7 @@ export async function pickFile(имя, тип = '') {
     console.warn(err);
     return undefined;                   // не вышло — отдадим скачиванием
   }
-}
+});
 
 /**
  * Записать один файл в выбранное место (или скачиванием, если места нет).
@@ -111,7 +116,7 @@ export async function pickFile(имя, тип = '') {
 export async function writeFile(место, blob, имя) {
   if (host() && typeof место?.id === 'number') {
     const итог = await host().writeFile(место.id, await байты(blob));
-    return { name: итог.name, parent: итог.parent, count: 1, reveal: итог.id };
+    return { name: итог.name, parent: итог.parent, path: итог.path, count: 1, reveal: итог.id };
   }
   if (место && typeof место.createWritable === 'function') {
     const поток = await место.createWritable();
